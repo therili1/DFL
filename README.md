@@ -1,31 +1,90 @@
 # Dream Future Launcher
 
-Cross-platform desktop launcher foundation built with Tauri 2, React,
-TypeScript, Vite, and Zustand.
+Кастомний лаунчер Minecraft: Java Edition. Кросплатформний десктопний
+застосунок (Windows / macOS / Linux) на Tauri 2 + React + TypeScript +
+Rust.
 
-## Requirements
+## Що вміє
 
-- Node.js 20 or newer
-- Rust toolchain with Cargo
-- Tauri 2 prerequisites for your operating system
+**Збірки та моди**
+- Створення/видалення/перейменування інстансів, окрема тека гри на кожен.
+- Fabric, Forge, NeoForge, Quilt -- підбір і встановлення лоадера під
+  обрану версію Minecraft.
+- Вбудований маркетплейс модів і модпаків: пошук і встановлення з
+  Modrinth і CurseForge, імпорт `.mrpack`/CurseForge zip прямо в лаунчер.
+- Резолвер залежностей модів (наприклад, автоматично підтягує потрібну
+  версію Fabric API під конкретну версію гри й лоадер, а не будь-яку
+  першу-ліпшу).
+- Черга завантажень з прогресом, перевіркою хешів і паралельним
+  скачуванням бібліотек/асетів/натівів.
 
-## Development
+**Java**
+- Автосканування встановлених JVM у системі + завантаження потрібної
+  версії (Eclipse Temurin) одним кліком, без ручного пошуку по сайтах.
+- Гнучке керування RAM (Xms/Xmx), кастомні JVM-аргументи.
+- На Windows лаунчер сам реєструє java.exe зборки як "High performance"
+  у налаштуваннях графіки Windows, щоб ноутбуки з двома відеокартами не
+  тихо запускали гру на інтегрованій графіці.
+- Сучасний набір GC-прапорів (ZGC) за замовчуванням замість застарілого
+  G1 без тюнінгу -- помітно стабільніший fps на важких модпаках.
+
+**Акаунти**
+- Вхід через Microsoft (офіційна автентифікація Mojang), Ely.by, і
+  офлайн-акаунти.
+- Реальне завантаження скінів на сервери Mojang (не локальна підміна --
+  скін бачать усі гравці), з локальною бібліотекою збережених скінів
+  (Mojang зберігає лише один активний скін, лаунчер -- історію).
+
+**Оформлення (Theme Engine)**
+- Повноцінний движок тем: від простого CSS-скіна поверх стандартного
+  інтерфейсу до повної заміни розмітки (HTML для сайдбару/топбару/
+  кожної сторінки окремо) і навіть JS-скриптів у пісочниці (без доступу
+  до файлової системи чи Tauri API).
+- Theme Maker/Theme Editor прямо в лаунчері -- редагування CSS/HTML/JS
+  і збірка готового `.dftp`-пакета без стороннього софту.
+- Формат тем `.dftp` -- звичайний zip з `manifest.json`, який можна
+  ділитись, встановлювати, редагувати.
+
+**Інше**
+- Discord Rich Presence -- показує в профілі Discord, що зараз
+  відбувається в лаунчері ("Грає у ...", "Редагує тему", "У маркетплейсі").
+- AI-помічник (Gemini) для допомоги з темами та питаннями по лаунчеру.
+- Логи запуску гри прямо в лаунчері, детальний дебаг зібраної
+  команди запуску перед стартом.
+
+## Технології
+
+Tauri 2 · React 19 · TypeScript · Vite · Zustand -- фронтенд;
+Rust (Cargo) -- бекенд/системна частина.
+
+## Вимоги для розробки
+
+- Node.js 20+
+- Rust toolchain (Cargo)
+- Системні залежності Tauri 2 для своєї ОС: https://v2.tauri.app/start/prerequisites/
+
+## Розробка
 
 ```bash
 npm install
 npm run tauri dev
 ```
 
-On Windows, double-click `setup-and-run.bat`.
+На Windows -- подвійний клік по `setup-and-run.bat`.
 
-## Production build
+## Збірка релізу
 
 ```bash
 npm install
 npm run tauri build
 ```
 
-On Windows, use `build-windows.bat`.
+На Windows -- подвійний клік по `build-windows.bat`.
+На Linux/macOS -- `./build-linux-macos.sh`.
 
-The project intentionally does not use Electron, Photino, Replit APIs, or
-Replit-specific package registries.
+Готовий білд з'явиться в `src-tauri/target/release/bundle/`.
+
+---
+
+Проєкт свідомо не використовує Electron, Photino, Replit API чи
+Replit-специфічні реєстри пакетів.
