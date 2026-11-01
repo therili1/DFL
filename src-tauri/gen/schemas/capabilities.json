@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default desktop capability for Dream Future Launcher","local":true,"windows":["main"],"permissions":["core:window:default","core:webview:default","core:event:default","core:event:allow-listen","core:event:allow-emit"]}}

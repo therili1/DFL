@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { Blocks, Check, Copy, Eye, FolderOpen, LoaderCircle, MoreHorizontal, Pencil, Plus, Rocket, Search, SlidersHorizontal, Terminal, Trash2, Upload, UserRound, X } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { InstanceManager, type Instance } from "../services/InstanceManager";
@@ -17,7 +18,11 @@ import { useLogsStore } from "../stores/logsStore";
 import { InstanceContentService, type InstanceContentSummary } from "../services/instance/InstanceContentService";
 import { JavaRuntime } from "../services/java/JavaRuntime";
 import { javaMajor } from "../services/java/JavaValidator";
-import { onThemeAction } from "../services/theme/themeActionBus";
+import InstanceTile from "../components/InstanceTile";
+import InstanceDetail from "../components/InstanceDetail";
+import { InstanceFilesService } from "../services/instance/InstanceFilesService";
+import { getInstanceSettings, moveInstanceSettings } from "../services/instance/instanceSettings";
+import { moveLastPlayed, recordLastPlayed } from "../services/instance/lastPlayed";
 
 const loaders = ["Vanilla", "Fabric", "Forge", "NeoForge", "Quilt"];
 
@@ -64,7 +69,13 @@ export default function Instances() {
   const [librarySearch, setLibrarySearch] = useState("");
   const [librarySort, setLibrarySort] = useState<"recent" | "name" | "size">("recent");
   const [libraryLoaderFilter, setLibraryLoaderFilter] = useState("");
-  const [expandedInstance, setExpandedInstance] = useState<string | null>(null);
+  const [openedInstance, setOpenedInstance] = useState<string | null>(null);
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [tileSize, setTileSizeState] = useState<"s" | "m" | "l">(() => {
+    try { const saved = localStorage.getItem("dfl.tileSize"); return saved === "m" || saved === "l" ? saved : "s"; } catch { return "s"; }
+  });
+  const setTileSize = (size: "s" | "m" | "l") => { setTileSizeState(size); try { localStorage.setItem("dfl.tileSize", size); } catch { /* ignore */ } };
 
   useEffect(() => { void loadInstances(); }, [loadInstances]);
   useEffect(() => { if (modal && !versions.length) void refreshVersions(); }, [modal, versions.length, refreshVersions]);
@@ -83,27 +94,6 @@ export default function Instances() {
       .finally(() => { if (!cancelled) setLoaderVersionsLoading(false); });
     return () => { cancelled = true; };
   }, [modal, loader, version]);
-
-  // Theme Engine 1.0 Preview: a theme's HTML/JS can trigger these same
-  // instance actions via data-action="launch" etc. -- routed here through
-  // themeActionBus (see MainLayout's handleThemeAction) rather than the
-  // theme calling any store/Tauri API directly. instances.find below is
-  // the only place a theme-supplied id gets resolved, and it can only
-  // ever match a real instance already in this list.
-  useEffect(() => {
-    const findInstance = (id: string) => instances.find((item) => item.name === id);
-    const unsubscribers = [
-      onThemeAction("launch", (params) => { const inst = findInstance(params.id); if (inst) void launch(inst); }),
-      onThemeAction("open_folder", (params) => { if (findInstance(params.id)) void InstanceManager.openFolder(params.id); }),
-      onThemeAction("rename", (params) => { if (findInstance(params.id)) { setEditing(params.id); setNewName(params.id); } }),
-      onThemeAction("delete", (params) => { const inst = findInstance(params.id); if (inst && window.confirm(`Delete ${inst.name}?`)) void deleteInstance(inst.name); }),
-      onThemeAction("duplicate", (params) => { const inst = findInstance(params.id); if (inst) void duplicate(inst); }),
-      onThemeAction("view", (params) => { const inst = findInstance(params.id); if (inst) void openContent(inst, "view"); }),
-      onThemeAction("edit", (params) => { const inst = findInstance(params.id); if (inst) void openContent(inst, "edit"); }),
-    ];
-    return () => unsubscribers.forEach((unsubscribe) => unsubscribe());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [instances]);
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -145,6 +135,7 @@ export default function Instances() {
     const account = accountOverride ?? selectedAccount;
     setLaunchError(null);
     setLaunching(instance.name);
+    recordLastPlayed(instance.name);
     const gameDirectory = instance.gameDirectory || `${instance.name}/`;
     try {
       // ── Resolve the version URL and ID based on the loader ──────────────────
@@ -214,18 +205,20 @@ export default function Instances() {
       }
 
       setLaunchStatus("Starting Minecraft…");
-      const effectiveRamMax = MemoryManager.clamp(ramMax, memory.systemMemoryMb);
-      const extraJvmArguments = javaArgs.trim() ? javaArgs.trim().split(/\s+/) : undefined;
+      const perInstance = getInstanceSettings(instance.name);
+      const effectiveRamMax = MemoryManager.clamp(perInstance.ramMax, memory.systemMemoryMb);
+      const effectiveRamMin = Math.min(perInstance.ramMin, effectiveRamMax);
+      const extraJvmArguments = perInstance.javaArgs.trim() ? perInstance.javaArgs.trim().split(/\s+/) : undefined;
 
       const result = await InstanceManager.launch({
         instanceDirectory: gameDirectory,
         instanceName: instance.name,
         version: resolvedVersion,
         javaPath,
-        ramMin,
+        ramMin: effectiveRamMin,
         ramMax: effectiveRamMax,
-        width,
-        height,
+        width: perInstance.width,
+        height: perInstance.height,
         username: account?.username,
         uuid: account?.uuid,
         userType: account?.type === "Ely.by" ? "ely" : account?.type === "Microsoft" ? "msa" : "legacy",
@@ -251,7 +244,7 @@ export default function Instances() {
       logStore.appendLine(result.pid, "launcher", `[Launcher] Minecraft : ${instance.minecraftVersion}  Loader: ${loader}`);
       logStore.appendLine(result.pid, "launcher", `[Launcher] Version ID: ${resolvedVersion}`);
       logStore.appendLine(result.pid, "launcher", `[Launcher] Java      : ${javaPath}`);
-      logStore.appendLine(result.pid, "launcher", `[Launcher] RAM       : ${ramMin}M – ${effectiveRamMax}M`);
+      logStore.appendLine(result.pid, "launcher", `[Launcher] RAM       : ${effectiveRamMin}M – ${effectiveRamMax}M`);
       logStore.appendLine(result.pid, "launcher", `[Launcher] Directory : ${gameDirectory}`);
       logStore.appendLine(result.pid, "launcher", `[Launcher] PID       : ${result.pid}`);
     } catch (reason) {
@@ -307,6 +300,28 @@ export default function Instances() {
       setAddingCategory(null);
     }
   };
+  const changePhoto = async (instance: Instance) => {
+    try {
+      const picked = await InstanceFilesService.browseImage();
+      if (!picked) return;
+      await InstanceFilesService.setIcon(instance.name, picked);
+      await loadInstances();
+    } catch (reason) {
+      setLaunchError(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+  // Home asks this page to launch / open an instance by navigating here
+  // with router state ({ launch: name } or { open: name }).
+  useEffect(() => {
+    const requested = location.state as { launch?: string; open?: string } | null;
+    if (!requested || (!requested.launch && !requested.open) || !instances.length) return;
+    const target = instances.find((item) => item.name === (requested.launch ?? requested.open));
+    navigate(location.pathname, { replace: true, state: null });
+    if (!target) return;
+    if (requested.launch) void launch(target);
+    else { selectInstance(target); setOpenedInstance(target.name); }
+  }, [location.state, instances]);
+  const openedInstanceData = openedInstance ? instances.find((item) => item.name === openedInstance) ?? null : null;
   const availableVersions = versions.filter((item) => (versionFilter === "all" || item.type === versionFilter) && item.id.toLowerCase().includes(versionSearch.toLowerCase()));
   const libraryLoaders = Array.from(new Set(instances.map((item) => item.loader))).sort();
   const visibleInstances = instances
@@ -337,11 +352,23 @@ export default function Instances() {
     setLaunchCommand(LauncherService.buildCommand(profile));
   };
 
-  return <div className="instances-page">
-    <div className="page-title instances-header"><div><span className="eyebrow"><Blocks size={13} /> LIBRARY</span><h1>Instances</h1><p>Your Minecraft installations, worlds, and configurations.</p></div><button className="primary-button" onClick={() => setModal(true)}><Plus size={16} /> Create Instance</button></div>
+  return <div className={`instances-page${openedInstanceData ? " detail-open" : ""}`}>
+    <div className="page-title instances-header"><div><span className="eyebrow"><Blocks size={13} /> LIBRARY</span><h1>Instances</h1><p>Your Minecraft installations, worlds, and configurations.</p></div><div style={{ display: "flex", gap: 10, alignItems: "center" }}><div className="tile-size-toggle" role="group" aria-label="Tile size">{(["s", "m", "l"] as const).map((size) => <button key={size} className={tileSize === size ? "active" : ""} onClick={() => setTileSize(size)} title={size === "s" ? "Small tiles" : size === "m" ? "Medium tiles" : "Large tiles"}>{size.toUpperCase()}</button>)}</div><button className="primary-button" onClick={() => setModal(true)}><Plus size={16} /> Create Instance</button></div></div>
     {error && <div className="instance-error">{error.replace("Error: ", "")}</div>}
     {launchError && <div className="instance-error">{launchError.replace("Error: ", "")}</div>}
     {launchStatus && <div className="instance-meta launch-status-banner">{launchStatus}</div>}
+    {openedInstanceData && <InstanceDetail
+      instance={openedInstanceData}
+      launching={launching === openedInstanceData.name}
+      onBack={() => setOpenedInstance(null)}
+      onLaunch={() => void launch(openedInstanceData)}
+      onChangePhoto={() => void changePhoto(openedInstanceData)}
+      onOpenFolder={() => void InstanceManager.openFolder(openedInstanceData.name)}
+      onRename={() => { setEditing(openedInstanceData.name); setNewName(openedInstanceData.name); }}
+      onDuplicate={() => void duplicate(openedInstanceData)}
+      onDelete={() => { if (window.confirm(`Delete ${openedInstanceData.name}?`)) { void deleteInstance(openedInstanceData.name); setOpenedInstance(null); } }}
+      onDownloadContent={() => { selectInstance(openedInstanceData); navigate("/marketplace"); }}
+    />}
     {instances.length > 0 && <div className="instances-toolbar">
       <div className="instances-search"><Search size={14} /><input value={librarySearch} onChange={(event) => setLibrarySearch(event.target.value)} placeholder="Search instances…" /></div>
       {libraryLoaders.length > 1 && <select value={libraryLoaderFilter} onChange={(event) => setLibraryLoaderFilter(event.target.value)}><option value="">All loaders</option>{libraryLoaders.map((item) => <option key={item} value={item}>{item}</option>)}</select>}
@@ -352,36 +379,7 @@ export default function Instances() {
       </select>
       <span className="instances-count">{visibleInstances.length} of {instances.length}</span>
     </div>}
-    {loading && !instances.length ? <div className="instance-loading">Loading your instances…</div> : instances.length ? (visibleInstances.length ? <div className="instances-list">{visibleInstances.map((instance) => {
-      const isExpanded = expandedInstance === instance.name;
-      return <article className={`managed-instance-card${isExpanded ? " expanded" : " collapsed"}`} key={instance.name} onClick={() => { selectInstance(instance); setExpandedInstance(instance.name); }}>
-      <div className="managed-banner"><div className="instance-mark">{instance.iconPath ? <img src={convertFileSrc(instance.iconPath)} alt="" /> : <Blocks size={25} />}</div><button className="card-menu" aria-label={`Actions for ${instance.name}`}><MoreHorizontal size={18} /></button></div>
-      <div className="managed-body"><div className="managed-heading"><div><h2>{instance.name}</h2><p>{instance.minecraftVersion} <span>·</span> {instance.loader}{instance.loaderVersion && instance.loader !== "Vanilla" ? ` ${instance.loaderVersion}` : ""}</p></div><span className="status-pill">READY</span></div>
-      {!isExpanded && <div className="instance-actions collapsed-actions">
-        <button className="primary-button launch-button" disabled={launching === instance.name} onClick={(event) => { event.stopPropagation(); void launch(instance); }}>{launching === instance.name ? <LoaderCircle className="spin" size={14} /> : <Rocket size={14} />} {launching === instance.name ? "Launching…" : "Play"}</button>
-      </div>}
-      <div className={`instance-expand${isExpanded ? " open" : ""}`}><div>
-      <div className="instance-meta"><span>Created {new Date(instance.created).toLocaleDateString()}</span><span>{formatSize(instance.size)}</span></div><div className="instance-actions">
-        <button className="primary-button launch-button" disabled={launching === instance.name} onClick={(event) => { event.stopPropagation(); void launch(instance); }}>{launching === instance.name ? <LoaderCircle className="spin" size={14} /> : <Rocket size={14} />} {launching === instance.name ? "Launching…" : "Play"}</button>
-        <div className="play-with-wrap">
-          <button title="Play with…" onClick={(event) => { event.stopPropagation(); setPlayWithFor(playWithFor === instance.name ? null : instance.name); }}><UserRound size={14} /></button>
-          {playWithFor === instance.name && <div className="play-with-menu" onClick={(event) => event.stopPropagation()}>
-            {accounts.length
-              ? accounts.map((account) => <button key={account.id} onClick={() => void launch(instance, account)} disabled={launching === instance.name}>{account.username}</button>)
-              : <span className="play-with-empty">No saved accounts</span>}
-          </div>}
-        </div>
-        <button title="View" onClick={(event) => { event.stopPropagation(); void openContent(instance, "view"); }}><Eye size={14} /></button>
-        <button title="Edit (mods/resourcepacks)" onClick={(event) => { event.stopPropagation(); void openContent(instance, "edit"); }}><SlidersHorizontal size={14} /></button>
-        <button title="Rename" onClick={(event) => { event.stopPropagation(); setEditing(instance.name); setNewName(instance.name); }}><Pencil size={14} /></button>
-        <button title="Duplicate" onClick={(event) => { event.stopPropagation(); void duplicate(instance); }}><Copy size={14} /></button>
-        <button title="Open folder" onClick={(event) => { event.stopPropagation(); void InstanceManager.openFolder(instance.name); }}><FolderOpen size={14} /></button>
-        <button className="danger-action" title="Delete" onClick={(event) => { event.stopPropagation(); if (window.confirm(`Delete ${instance.name}?`)) void deleteInstance(instance.name); }}><Trash2 size={14} /></button>
-      </div>
-      </div></div>
-      </div>
-     </article>;
-    })}</div> : <div className="instances-empty-filtered"><Search size={20} /><span>No instances match your search.</span></div>) : <div className="instances-empty"><div className="empty-icon"><Blocks size={24} /></div><span className="eyebrow">YOUR LIBRARY IS READY</span><h2>No instances yet</h2><p>Create your first Minecraft instance to get started.</p><button className="primary-button" onClick={() => setModal(true)}><Plus size={15} /> Create Instance</button></div>}
+    {loading && !instances.length ? <div className="instance-loading">Loading your instances…</div> : instances.length ? (visibleInstances.length ? <div className={`instance-tiles instance-tiles--${tileSize}`}>{visibleInstances.map((instance) => <InstanceTile key={instance.name} instance={instance} launching={launching === instance.name} onOpenSettings={() => { selectInstance(instance); setOpenedInstance(instance.name); }} onLaunch={() => void launch(instance)} onChangePhoto={() => void changePhoto(instance)} />)}</div> : <div className="instances-empty-filtered"><Search size={20} /><span>No instances match your search.</span></div>) : <div className="instances-empty"><div className="empty-icon"><Blocks size={24} /></div><span className="eyebrow">YOUR LIBRARY IS READY</span><h2>No instances yet</h2><p>Create your first Minecraft instance to get started.</p><button className="primary-button" onClick={() => setModal(true)}><Plus size={15} /> Create Instance</button></div>}
      {instances.length > 0 && <section className="launch-debug-builder"><div className="section-heading"><div><span className="eyebrow"><Terminal size={13} /> LAUNCH CORE</span><h2>Build Launch Command</h2><p className="section-description">Prepare a launch command for the selected instance. Minecraft will not start yet.</p></div></div><div className="launch-form-grid"><label>Java<select value={selectedJava?.path || ""} onChange={(event) => { const java = javaInstallations.find((item) => item.path === event.target.value); if (java) useJavaStore.getState().setDefaultJava(java); }}><option value="">System Java</option>{javaInstallations.map((java) => <option key={java.path} value={java.path}>{java.version} · {java.vendor}</option>)}</select></label><label>RAM Minimum (MB)<input type="number" min={512} max={memory.maximumMemoryMb} value={ramMin} onChange={(event) => setRamMin(Number(event.target.value))} /></label><label>RAM Maximum (MB)<input type="number" min={512} max={memory.maximumMemoryMb} value={ramMax} onChange={(event) => setRamMax(Number(event.target.value))} /></label><label>Width<input type="number" min={640} value={width} onChange={(event) => setWidth(Number(event.target.value))} /></label><label>Height<input type="number" min={480} value={height} onChange={(event) => setHeight(Number(event.target.value))} /></label><label className="full-row">Java Arguments<input value={javaArgs} onChange={(event) => setJavaArgs(event.target.value)} placeholder="-XX:+UseZGC -Dfoo=bar" /></label></div><div className="memory-note">System RAM: {memory.systemMemoryMb} MB · Maximum allowed: {memory.maximumMemoryMb} MB · Recommended: {memory.recommendedMemoryMb} MB</div><button className="primary-button" onClick={() => buildLaunchCommand(instances[0])}><Terminal size={15} /> Build Launch Command</button></section>}
      {launchCommand && <section className="launch-debug-panel"><div className="section-heading"><div><span className="eyebrow">LAUNCH DEBUG</span><h2>Command prepared</h2></div><button className="text-button" onClick={() => setLaunchCommand(null)}>Clear</button></div><div className="debug-grid"><div><span>Java</span><strong>{launchCommand.javaPath}</strong></div><div><span>RAM</span><strong>{launchCommand.ram}</strong></div><div><span>Version</span><strong>{launchCommand.version}</strong></div><div><span>Working Directory</span><strong>{launchCommand.workingDirectory}</strong></div><div><span>Libraries</span><strong>{launchCommand.libraries.length ? launchCommand.libraries.length : "Not downloaded yet"}</strong></div></div><pre className="command-output">{launchCommand.command}</pre></section>}
     {contentModal && <div className="modal-backdrop" onClick={() => setContentModal(null)}><div className="modal-card compact-modal" onClick={(event) => event.stopPropagation()}>
@@ -413,7 +411,7 @@ export default function Instances() {
       </div>}
     </div></div>}
 
-    {editing && <div className="modal-backdrop" onClick={() => setEditing(null)}><div className="modal-card compact-modal" onClick={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setEditing(null)}><X size={17} /></button><span className="eyebrow">INSTANCE SETTINGS</span><h2>Rename instance</h2><input autoFocus value={newName} onChange={(event) => setNewName(event.target.value)} /><button className="primary-button modal-submit" onClick={async () => { if (newName.trim()) { await renameInstance(editing, newName.trim()); setEditing(null); } }}>Save name</button></div></div>}
+    {editing && <div className="modal-backdrop" onClick={() => setEditing(null)}><div className="modal-card compact-modal" onClick={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setEditing(null)}><X size={17} /></button><span className="eyebrow">INSTANCE SETTINGS</span><h2>Rename instance</h2><input autoFocus value={newName} onChange={(event) => setNewName(event.target.value)} /><button className="primary-button modal-submit" onClick={async () => { if (newName.trim()) { await renameInstance(editing, newName.trim()); moveInstanceSettings(editing, newName.trim()); moveLastPlayed(editing, newName.trim()); if (openedInstance === editing) setOpenedInstance(newName.trim()); setEditing(null); } }}>Save name</button></div></div>}
     {modal && <div className="modal-backdrop" onClick={() => setModal(false)}><form className="modal-card version-modal" onSubmit={submit} onClick={(event) => event.stopPropagation()}><button type="button" className="modal-close" onClick={() => setModal(false)}><X size={17} /></button><span className="eyebrow">NEW INSTANCE</span><h2>Create Instance</h2><label>Name<input value={name} onChange={(event) => setName(event.target.value)} placeholder="My Survival World" required /></label><div className="version-label-row"><label>Minecraft Version{versionsLoading ? <div className="version-loading"><LoaderCircle className="spin" size={14} /> Loading Mojang versions…</div> : <select value={version} onChange={(event) => setVersion(event.target.value)} required><option value="" disabled>Select a version</option>{availableVersions.map((item) => <option key={item.id} value={item.id}>{item.id} · {item.type} · {new Date(item.releaseTime).toLocaleDateString()}</option>)}</select>}</label><button type="button" className="refresh-versions" onClick={() => void refreshVersions()} title="Refresh versions"><LoaderCircle className={versionsLoading ? "spin" : ""} size={15} /></button></div>{versionsError && <div className="version-error">{versionsError}</div>}<div className="version-tools"><div className="version-search"><Search size={14} /><input value={versionSearch} onChange={(event) => setVersionSearch(event.target.value)} placeholder="Search versions" /></div><div className="version-filters">{[["all", "All"], ["release", "Release"], ["snapshot", "Snapshot"], ["old_alpha", "Old Alpha"], ["old_beta", "Old Beta"]].map(([value, label]) => <button type="button" className={versionFilter === value ? "active" : ""} key={value} onClick={() => setVersionFilter(value as typeof versionFilter)}>{label}{value === "release" && latestRelease && <Check size={11} />}</button>)}</div></div><label>Loader<select value={loader} onChange={(event) => setLoader(event.target.value)}>{loaders.map((item) => <option key={item}>{item}</option>)}</select></label>{loader !== "Vanilla" && <label>Loader Version{loaderVersionsLoading ? <div className="version-loading"><LoaderCircle className="spin" size={14} /> Loading {loader} versions…</div> : <select value={loaderVersion} onChange={(event) => setLoaderVersion(event.target.value)} required>{!loaderVersions.length && <option value="" disabled>No versions found</option>}{loaderVersions.map((item) => <option key={item} value={item}>{item}</option>)}</select>}</label>}{loaderVersionsError && <div className="version-error">{loaderVersionsError}</div>}<label>Game Directory<input value={gameDirectory} onChange={(event) => setGameDirectory(event.target.value)} placeholder="Optional custom directory" /></label><button className="primary-button modal-submit" type="submit" disabled={!version || versionsLoading}><Plus size={15} /> Create Instance</button></form></div>}
   </div>;
 }

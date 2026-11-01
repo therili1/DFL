@@ -127,6 +127,8 @@ use theme::{theme_install, theme_list, theme_current, theme_activate, theme_deac
 use skins::{mc_profile_get, mc_skin_upload, mc_skin_reset, skins_library_list, skins_library_add, skins_library_remove};
 
 mod instance_content;
+mod instance_extra;
+use instance_extra::{hash_instance_files, list_instance_files, set_instance_file_enabled, browse_image_file, set_instance_icon, read_instance_notes, write_instance_notes};
 use instance_content::{get_instance_content, remove_instance_file, add_instance_file, browse_local_content_file, list_all_worlds, browse_datapack_file, install_world_datapack, list_all_screenshots};
 
 mod microsoft_auth;
@@ -220,7 +222,13 @@ struct AppConfig {
     // a real toggle in Settings, not just a silent feature.
     #[serde(default = "default_true")]
     discord_presence_enabled: bool,
+    // GPU used to run Minecraft: "auto" (leave the OS to decide),
+    // "discrete" (NVIDIA/AMD dGPU) or "integrated" (iGPU).
+    #[serde(default = "default_gpu_preference")]
+    gpu_preference: String,
 }
+
+fn default_gpu_preference() -> String { "auto".to_string() }
 
 fn default_true() -> bool { true }
 
@@ -236,6 +244,7 @@ impl Default for AppConfig {
             gemini_api_key: None,
             ai_helper_enabled: false,
             discord_presence_enabled: true,
+            gpu_preference: default_gpu_preference(),
         }
     }
 }
@@ -1906,19 +1915,164 @@ async fn launch_instance(app: AppHandle, instance_directory: String, instance_na
 /// set for that path yet -- it never overwrites a preference the user (or
 /// another launcher) already chose on purpose, e.g. to save battery.
 #[cfg(target_os = "windows")]
-fn set_high_performance_gpu_preference(executable_path: &Path) {
+fn set_high_performance_gpu_preference(executable_path: &Path, preference: &str) {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let Ok((key, _)) = hkcu.create_subkey("Software\\Microsoft\\DirectX\\UserGpuPreferences") else { return; };
     let path_str = executable_path.to_string_lossy().into_owned();
-    if key.get_value::<String, _>(&path_str).is_err() {
-        let _ = key.set_value(&path_str, &"GpuPreference=2;".to_string());
+    match preference {
+        // Explicit user choice always wins and overwrites.
+        "discrete" => { let _ = key.set_value(&path_str, &"GpuPreference=2;".to_string()); }
+        "integrated" => { let _ = key.set_value(&path_str, &"GpuPreference=1;".to_string()); }
+        // Auto: only fill in when nothing is set yet.
+        _ => {
+            if key.get_value::<String, _>(&path_str).is_err() {
+                let _ = key.set_value(&path_str, &"GpuPreference=2;".to_string());
+            }
+        }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn set_high_performance_gpu_preference(_executable_path: &Path) {}
+fn set_high_performance_gpu_preference(_executable_path: &Path, _preference: &str) {}
+
+/// Names of the GPUs found on this machine (best effort, empty on failure).
+fn list_gpus_impl() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(output) = silent_command("lspci").output() else { return Vec::new(); };
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        return text.lines()
+            .filter(|l| { let low = l.to_lowercase(); low.contains("vga compatible") || low.contains("3d controller") || low.contains("display controller") })
+            .map(|l| l.splitn(3, ": ").nth(2).or_else(|| l.splitn(2, ": ").nth(1)).unwrap_or(l).trim().to_string())
+            .collect();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(output) = silent_command("powershell").args(["-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController).Name"]).output() else { return Vec::new(); };
+        return String::from_utf8_lossy(&output.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    }
+    #[allow(unreachable_code)]
+    Vec::new()
+}
+
+/// Linux: pick the GPU via PRIME offload environment variables.
+/// Environment variables the system itself uses to run a program on the
+/// discrete / integrated GPU, as reported by switcheroo-control (this is
+/// exactly what KDE/GNOME's "Run using dedicated graphics" applies, so it
+/// is correct for Wayland, XWayland, EGL, GLX and Vulkan alike).
+#[cfg(target_os = "linux")]
+fn switcheroo_env(want_discrete: bool) -> Option<Vec<(String, String)>> {
+    let output = silent_command("switcherooctl").arg("list").output().ok()?;
+    if !output.status.success() { return None; }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut discrete = false;
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut found: Option<Vec<(String, String)>> = None;
+    let mut have_device = false;
+    let flush = |discrete: bool, env: &mut Vec<(String, String)>, found: &mut Option<Vec<(String, String)>>| {
+        if found.is_none() && discrete == want_discrete && !env.is_empty() { *found = Some(std::mem::take(env)); } else { env.clear(); }
+    };
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("Device:") {
+            if have_device { flush(discrete, &mut env, &mut found); }
+            have_device = true; discrete = false;
+        } else if let Some(v) = t.strip_prefix("Discrete:") {
+            discrete = v.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(v) = t.strip_prefix("Environment:") {
+            env = v.split_whitespace().filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
+        }
+    }
+    if have_device { flush(discrete, &mut env, &mut found); }
+    found
+}
+
+#[cfg(target_os = "linux")]
+fn apply_gpu_env(command: &mut Command, preference: &str) {
+    let want_discrete = match preference { "discrete" => true, "integrated" => false, _ => return };
+    if let Some(vars) = switcheroo_env(want_discrete) {
+        let is_nvidia = vars.iter().any(|(k, v)| (k == "__GLX_VENDOR_LIBRARY_NAME" && v == "nvidia") || k == "__NV_PRIME_RENDER_OFFLOAD");
+        for (key, value) in vars { command.env(key, value); }
+        // switcheroo-control only sets GLX/Vulkan variables for NVIDIA. Minecraft
+        // creates its context through EGL, which ignores them and silently stays
+        // on the default (integrated) GPU, so point glvnd's EGL at NVIDIA too.
+        if want_discrete && is_nvidia {
+            for dir in ["/usr/share/glvnd/egl_vendor.d", "/etc/glvnd/egl_vendor.d", "/usr/local/share/glvnd/egl_vendor.d"] {
+                let file = format!("{dir}/10_nvidia.json");
+                if Path::new(&file).exists() { command.env("__EGL_VENDOR_LIBRARY_FILENAMES", file); break; }
+            }
+        }
+        return;
+    }
+    // Fallback when switcherooctl is not installed.
+    let has_nvidia = list_gpus_impl().iter().any(|g| g.to_lowercase().contains("nvidia"));
+    if want_discrete {
+        if has_nvidia {
+            command.env("__NV_PRIME_RENDER_OFFLOAD", "1")
+                .env("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
+                .env("__VK_LAYER_NV_optimus", "NVIDIA_only");
+        } else {
+            command.env("DRI_PRIME", "1");
+        }
+    } else {
+        command.env("DRI_PRIME", "0");
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn apply_gpu_env(_command: &mut Command, _preference: &str) {}
+
+#[tauri::command]
+async fn list_gpus() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(list_gpus_impl).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_gpu_preference(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(read_app_config(&app).gpu_preference))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_gpu_preference(app: AppHandle, preference: String) -> Result<(), String> {
+    if !matches!(preference.as_str(), "auto" | "discrete" | "integrated") { return Err("Unknown GPU preference.".into()); }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut config = read_app_config(&app);
+        config.gpu_preference = preference;
+        write_app_config(&app, &config)
+    }).await.map_err(|e| e.to_string())?
+}
+
+/// Total physical RAM in MB. The webview's navigator.deviceMemory is
+/// capped/unavailable (WebKitGTK reports nothing), so ask the OS.
+#[tauri::command]
+fn get_system_memory_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = fs::read_to_string("/proc/meminfo") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    let kb: u64 = rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+                    return kb / 1024;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = silent_command("powershell").args(["-NoProfile", "-Command", "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"]).output() {
+            if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() { return bytes / 1024 / 1024; }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = silent_command("sysctl").args(["-n", "hw.memsize"]).output() {
+            if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() { return bytes / 1024 / 1024; }
+        }
+    }
+    0
+}
 
 fn launch_instance_impl(app: AppHandle, instance_directory: String, instance_name: Option<String>, version: String, java_path: String, ram_min: u32, ram_max: u32, width: u32, height: u32, username: Option<String>, uuid: Option<String>, access_token: Option<String>, user_type: Option<String>, extra_jvm_arguments: Option<Vec<String>>) -> Result<LaunchResult, String> {
     // Discord Rich Presence: announce "Playing <instance>" the moment the
@@ -2056,7 +2210,8 @@ fn launch_instance_impl(app: AppHandle, instance_directory: String, instance_nam
     all_arguments.extend(game_arguments.clone());
 
     let executable = java_file(Path::new(&java_path));
-    set_high_performance_gpu_preference(&executable);
+    let gpu_preference = read_app_config(&app).gpu_preference;
+    set_high_performance_gpu_preference(&executable, &gpu_preference);
 
     // Windows caps the total CreateProcess command line at ~32,767 chars.
     // A full classpath (every library + mod jar) plus JVM/game args can
@@ -2084,6 +2239,7 @@ fn launch_instance_impl(app: AppHandle, instance_directory: String, instance_nam
     }
 
     let mut command = silent_command(&executable);
+    apply_gpu_env(&mut command, &gpu_preference);
     command
         .arg(format!("@{}", argfile_path.to_string_lossy()))
         .current_dir(&root)
@@ -2091,6 +2247,25 @@ fn launch_instance_impl(app: AppHandle, instance_directory: String, instance_nam
         .stderr(std::process::Stdio::piped());
     let mut child = command.spawn().map_err(|e| format!("Failed to start Minecraft: {e}"))?;
     let pid = child.id();
+    {
+        // Diagnostics: show in Logs exactly which GPU variables the game got.
+        let gpu_env: Vec<String> = command.get_envs()
+            .filter_map(|(k, v)| {
+                let key = k.to_string_lossy().into_owned();
+                let hit = ["NV", "GLX", "EGL", "DRI_PRIME", "VK_"].iter().any(|p| key.contains(p));
+                if hit { Some(format!("{}={}", key, v.map(|x| x.to_string_lossy().into_owned()).unwrap_or_default())) } else { None }
+            })
+            .collect();
+        let gpu_line = format!("[launcher] GPU preference: {} | env: {}", gpu_preference, if gpu_env.is_empty() { "(none)".to_string() } else { gpu_env.join(" ") });
+        // Also kept in a file: the Logs page may only start listening after
+        // this function returns, so an immediate event can be missed.
+        let _ = fs::write(root.join(".gpu-env.txt"), format!("{gpu_line}\n"));
+        let app_for_gpu = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            let _ = app_for_gpu.emit("minecraft-log", serde_json::json!({ "pid": pid, "stream": "stdout", "line": gpu_line }));
+        });
+    }
     discord_presence::update(Some(format!("Playing {display_name}")), Some(format!("Minecraft {version}")));
 
     if let Some(stdout) = child.stdout.take() {
@@ -3045,7 +3220,7 @@ pub fn run() {
             discord_presence::init(read_app_config(&app.handle().clone()).discord_presence_enabled);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![greet, get_data_directory, browse_data_directory, set_data_directory, create_instance, list_instances, get_active_instance, delete_instance, rename_instance, change_instance_folder, open_instance_folder, scan_java, save_java, remove_java, browse_java, download_java, open_java_folder, delete_java_runtime, download_version, launch_instance, discord_presence_update, discord_presence_clear, get_discord_presence_enabled, set_discord_presence_enabled, get_fabric_loader_url, get_quilt_loader_url, list_fabric_loader_versions, list_quilt_loader_versions, list_forge_versions, list_neoforge_versions, install_forge, install_neoforge, list_accounts, save_account, remove_account, browse_skin_file, install_modrinth_file, install_modrinth_modpack, import_mrpack, theme_install, theme_list, theme_current, theme_activate, theme_deactivate, theme_remove, theme_read_css, theme_read_page_css, theme_write_page_css, theme_update_layout, browse_dftp_file, browse_theme_asset, browse_theme_fonts, browse_custom_css_file, theme_pack, theme_download_template, theme_download_dev_example, theme_download_video_example, theme_read_template, theme_list_templates, theme_write_template, theme_read_theme_js, theme_write_theme_js, open_theme_url, get_instance_content, remove_instance_file, add_instance_file, browse_local_content_file, list_all_worlds, browse_datapack_file, install_world_datapack, list_all_screenshots, ely_login, ely_refresh, ely_logout, ms_login_start, ms_login_complete, ms_refresh, ms_logout, save_gemini_api_key, has_gemini_api_key, set_ai_helper_enabled, get_ai_helper_enabled, get_ai_helper_visible, generate_theme_css, gemini_chat, save_chat_message_as_css, assistant_chat, marketplace_list_themes, marketplace_download_theme, marketplace_rate_theme, marketplace_upload_theme, marketplace_status, search_curseforge_mods, get_curseforge_mod, get_curseforge_mod_files, install_curseforge_modpack, mc_profile_get, mc_skin_upload, mc_skin_reset, skins_library_list, skins_library_add, skins_library_remove])
+        .invoke_handler(tauri::generate_handler![greet, get_data_directory, browse_data_directory, set_data_directory, create_instance, list_instances, get_active_instance, delete_instance, rename_instance, change_instance_folder, open_instance_folder, scan_java, save_java, remove_java, browse_java, download_java, open_java_folder, delete_java_runtime, download_version, launch_instance, discord_presence_update, discord_presence_clear, get_discord_presence_enabled, set_discord_presence_enabled, list_gpus, get_gpu_preference, set_gpu_preference, get_system_memory_mb, get_fabric_loader_url, get_quilt_loader_url, list_fabric_loader_versions, list_quilt_loader_versions, list_forge_versions, list_neoforge_versions, install_forge, install_neoforge, list_accounts, save_account, remove_account, browse_skin_file, install_modrinth_file, install_modrinth_modpack, import_mrpack, theme_install, theme_list, theme_current, theme_activate, theme_deactivate, theme_remove, theme_read_css, theme_read_page_css, theme_write_page_css, theme_update_layout, browse_dftp_file, browse_theme_asset, browse_theme_fonts, browse_custom_css_file, theme_pack, theme_download_template, theme_download_dev_example, theme_download_video_example, theme_read_template, theme_list_templates, theme_write_template, theme_read_theme_js, theme_write_theme_js, open_theme_url, get_instance_content, remove_instance_file, add_instance_file, browse_local_content_file, list_all_worlds, browse_datapack_file, install_world_datapack, list_all_screenshots, list_instance_files, hash_instance_files, set_instance_file_enabled, browse_image_file, set_instance_icon, read_instance_notes, write_instance_notes, ely_login, ely_refresh, ely_logout, ms_login_start, ms_login_complete, ms_refresh, ms_logout, save_gemini_api_key, has_gemini_api_key, set_ai_helper_enabled, get_ai_helper_enabled, get_ai_helper_visible, generate_theme_css, gemini_chat, save_chat_message_as_css, assistant_chat, marketplace_list_themes, marketplace_download_theme, marketplace_rate_theme, marketplace_upload_theme, marketplace_status, search_curseforge_mods, get_curseforge_mod, get_curseforge_mod_files, install_curseforge_modpack, mc_profile_get, mc_skin_upload, mc_skin_reset, skins_library_list, skins_library_add, skins_library_remove])
         .run(tauri::generate_context!())
         .expect("error while running Dream Future Launcher");
 }

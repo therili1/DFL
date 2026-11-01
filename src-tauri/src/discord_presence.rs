@@ -31,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// This placeholder is not a real, usable application -- until it's
 /// replaced, connect() will simply fail (harmlessly, silently, forever)
 /// and the rest of the launcher works exactly as before.
-const CLIENT_ID: &str = "0000000000000000000";
+const CLIENT_ID: &str = "1565630445469573241";
 
 /// Asset key uploaded under the Discord application's Rich Presence ->
 /// Art Assets tab. Purely cosmetic -- if it doesn't exist Discord just

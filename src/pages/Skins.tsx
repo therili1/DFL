@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Check, LoaderCircle, Plus, RotateCcw, Shirt, Trash2, X } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import { ArrowLeft, Check, LoaderCircle, Plus, RotateCcw, Shirt, Trash2, X } from "lucide-react";
 import { useAccountStore } from "../stores/accountStore";
 import { resolveAvatarSrc } from "../services/accounts/OfflineAccount";
 import { SkinService, type McProfile, type SkinLibraryEntry } from "../services/SkinService";
@@ -7,6 +8,7 @@ import SkinViewer3D from "../components/SkinViewer3D";
 import SkinFaceThumbnail from "../components/SkinFaceThumbnail";
 
 export default function Skins() {
+  const navigate = useNavigate();
   const selectedAccount = useAccountStore((state) => state.selectedAccount);
   const [profile, setProfile] = useState<McProfile | null>(null);
   const [library, setLibrary] = useState<SkinLibraryEntry[]>([]);
@@ -74,6 +76,7 @@ export default function Skins() {
     <div className="skins-page">
       <div className="page-title">
         <div>
+          <button className="secondary-button" style={{ marginBottom: 10 }} onClick={() => navigate("/accounts")}><ArrowLeft size={14} /> Accounts</button>
           <span className="eyebrow"><Shirt size={13} /> SKINS</span>
           <h1>Скіни</h1>
           <p>Завантаж скін на сервери Mojang — його бачитимуть усі гравці, як і в офіційному лаунчері.</p>

@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { CheckSquare, ChevronDown, Download, ExternalLink, Filter, LoaderCircle, Search, Square, Store, X } from "lucide-react";
 import MinecraftVersionPicker from "../components/MinecraftVersionPicker";
-import ThemeMarketplace from "./ThemeMarketplace";
 import { CacheService } from "../services/modrinth/CacheService";
 import { CategoryService, CURSEFORGE_CLASS_ID, type MarketSource } from "../services/modrinth/CategoryService";
 import { DependencyResolver, type ResolvedDependency, type UnresolvedDependency } from "../services/modrinth/DependencyResolver";
@@ -13,7 +12,7 @@ import { type Project } from "../services/modrinth/ProjectService";
 import { CurseForgeService, type CurseForgeFile, type CurseForgeMod } from "../services/curseforge/CurseForgeService";
 import { useInstanceStore } from "../stores/InstanceStore";
 
-const tabs = [{ value: "mod", label: "Mods" }, { value: "modpack", label: "Modpacks" }, { value: "shader", label: "Shaders" }, { value: "resourcepack", label: "Resource Packs" }, { value: "datapack", label: "Data Packs" }, { value: "theme", label: "Themes" }];
+const tabs = [{ value: "mod", label: "Mods" }, { value: "modpack", label: "Modpacks" }, { value: "shader", label: "Shaders" }, { value: "resourcepack", label: "Resource Packs" }, { value: "datapack", label: "Data Packs" }];
 
 type DownloadProgressEvent = {
   taskId: string;
@@ -151,7 +150,6 @@ export default function Marketplace() {
   }, [selectedInstance?.name]);
 
   useEffect(() => {
-    if (type === "theme") return;
     if (isCurseforge) void loadCurseforge(); else void load();
   }, [type, version, loader, sort, page, source, selectedCategories]);
   useEffect(() => { void loadInstances(); }, [loadInstances]);
@@ -376,7 +374,7 @@ export default function Marketplace() {
   return <div className="marketplace-page">
     <div className="page-title marketplace-header"><div><span className="eyebrow"><Store size={13} /> {isCurseforge ? "CURSEFORGE CENTER" : "MODRINTH CENTER"}</span><h1>Marketplace</h1><p>Discover community projects from the official {isCurseforge ? "CurseForge" : "Modrinth"} API.</p></div></div>
 
-    {type !== "theme" && CategoryService.curseforgeCapableTypes.has(type) && <div className="market-source-toggle">
+    {CategoryService.curseforgeCapableTypes.has(type) && <div className="market-source-toggle">
       <span>Джерело:</span>
       <button type="button" className={source === "modrinth" ? "active" : ""} onClick={() => setSource("modrinth")}>
         {source === "modrinth" ? <CheckSquare size={15} /> : <Square size={15} />} Modrinth
@@ -386,7 +384,7 @@ export default function Marketplace() {
       </button>
     </div>}
 
-    {type !== "modpack" && type !== "theme" && <div className="market-instance-bar">
+    {type !== "modpack" && <div className="market-instance-bar">
       <span>Install target:</span>
       {instances.length ? <select value={selectedInstance?.name ?? ""} onChange={(event) => selectInstance(instances.find((item) => item.name === event.target.value) ?? null)}>
         {instances.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
@@ -395,7 +393,7 @@ export default function Marketplace() {
 
     <div className="market-tabs">{tabs.map((tab) => <button className={type === tab.value ? "active" : ""} key={tab.value} onClick={() => { setType(tab.value); setPage(0); }}>{tab.label}</button>)}</div>
 
-    {type === "theme" ? <ThemeMarketplace /> : <>
+    {<>
     <section className="market-controls">
       <div className="market-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { setPage(0); isCurseforge ? void loadCurseforge() : void load(); } }} placeholder={isCurseforge ? "Search CurseForge projects" : "Search Modrinth projects"} /></div>
       {!isCurseforge && <MinecraftVersionPicker value={version} onChange={(value) => { setVersion(value); setPage(0); }} placeholder="Minecraft version" />}
