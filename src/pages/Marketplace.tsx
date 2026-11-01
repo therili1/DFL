@@ -1,9 +1,12 @@
+import { useLocation, useNavigate } from "react-router-dom";
+import ModrinthServerCard from "../components/ModrinthServerCard";
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { CheckSquare, ChevronDown, Download, ExternalLink, Filter, LoaderCircle, Search, Square, Store, X } from "lucide-react";
 import MinecraftVersionPicker from "../components/MinecraftVersionPicker";
 import { CacheService } from "../services/modrinth/CacheService";
 import { CategoryService, CURSEFORGE_CLASS_ID, type MarketSource } from "../services/modrinth/CategoryService";
+import { ModUpdateService } from "../services/modrinth/ModUpdateService";
 import { DependencyResolver, type ResolvedDependency, type UnresolvedDependency } from "../services/modrinth/DependencyResolver";
 import { DownloadService } from "../services/modrinth/DownloadService";
 import { searchProjects, type SearchResult } from "../services/modrinth/SearchService";
@@ -12,7 +15,7 @@ import { type Project } from "../services/modrinth/ProjectService";
 import { CurseForgeService, type CurseForgeFile, type CurseForgeMod } from "../services/curseforge/CurseForgeService";
 import { useInstanceStore } from "../stores/InstanceStore";
 
-const tabs = [{ value: "mod", label: "Mods" }, { value: "modpack", label: "Modpacks" }, { value: "shader", label: "Shaders" }, { value: "resourcepack", label: "Resource Packs" }, { value: "datapack", label: "Data Packs" }];
+const tabs = [{ value: "mod", label: "Mods" }, { value: "modpack", label: "Modpacks" }, { value: "shader", label: "Shaders" }, { value: "resourcepack", label: "Resource Packs" }, { value: "datapack", label: "Data Packs" }, { value: "server", label: "Servers" }];
 
 type DownloadProgressEvent = {
   taskId: string;
@@ -57,8 +60,20 @@ function matchesCurseForgeCategories(item: CurseForgeMod, selected: Set<string>)
   return Array.from(selected).some((label) => modLabels.includes(normalizeLabel(label)));
 }
 
+const normLoader = (value?: string | null) => (value ? value.toLowerCase() : undefined);
+
 export default function Marketplace() {
   const [type, setType] = useState("mod");
+  const routerLocation = useLocation();
+  const routerNavigate = useNavigate();
+  // The instance page's "Find on Modrinth" opens this page on the Servers tab.
+  useEffect(() => {
+    const requested = (routerLocation.state as { type?: string } | null)?.type;
+    if (!requested) return;
+    setType(requested);
+    setPage(0);
+    routerNavigate(routerLocation.pathname, { replace: true, state: null });
+  }, [routerLocation.state]);
   const [query, setQuery] = useState("");
   const [version, setVersion] = useState("");
   const [loader, setLoader] = useState("");
@@ -95,6 +110,9 @@ export default function Marketplace() {
   const [versionsLoading, setVersionsLoading] = useState(false);
   const [versionsError, setVersionsError] = useState<string | null>(null);
   const [selectedVersionId, setSelectedVersionId] = useState<string>("");
+  const [showOthers, setShowOthers] = useState(false);
+  const [othersLoading, setOthersLoading] = useState(false);
+  const [othersByProject, setOthersByProject] = useState<Record<string, ModrinthVersion[]>>({});
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [newInstanceName, setNewInstanceName] = useState("");
   const [progress, setProgress] = useState<DownloadProgressEvent | null>(null);
@@ -105,6 +123,8 @@ export default function Marketplace() {
   // Dependency-picker state: required dependencies of the currently selected version.
   const [dependencies, setDependencies] = useState<ResolvedDependency[]>([]);
   const [unresolvedDeps, setUnresolvedDeps] = useState<UnresolvedDependency[]>([]);
+  const [optionalDeps, setOptionalDeps] = useState<ResolvedDependency[]>([]);
+  const [installedDepTitles, setInstalledDepTitles] = useState<string[]>([]);
   const [dependenciesLoading, setDependenciesLoading] = useState(false);
   const [selectedDeps, setSelectedDeps] = useState<Set<string>>(new Set());
 
@@ -112,7 +132,7 @@ export default function Marketplace() {
 
   const categoryOptions = CategoryService.categoriesFor(type, source);
   const loadersAvailable = CategoryService.loadersAvailable(source);
-  const isCurseforge = source === "curseforge";
+  const isCurseforge = source === "curseforge" && type !== "server";
 
   const load = async () => {
     setLoading(true); setError(null);
@@ -120,7 +140,9 @@ export default function Marketplace() {
     const key = JSON.stringify({ type, query, version, loader, sort, page, categories });
     try {
       const cached = CacheService.get<SearchResult>(key);
-      const data = cached ?? await searchProjects({ query, projectType: type, version, loader, sort, offset: page * 20, categories });
+      const data = cached ?? await searchProjects(type === "server"
+        ? { query, projectType: "minecraft_java_server", version: "", loader: "", sort, offset: page * 20 }
+        : { query, projectType: type, version, loader, sort, offset: page * 20, categories });
       if (!cached) CacheService.set(key, data);
       setResult(data);
     } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
@@ -145,7 +167,7 @@ export default function Marketplace() {
     // filter and the instance's actual version could silently disagree).
     if (!selectedInstance) return;
     if (selectedInstance.minecraftVersion) setVersion(selectedInstance.minecraftVersion);
-    if (selectedInstance.loader) setLoader(selectedInstance.loader);
+    if (selectedInstance.loader) setLoader(normLoader(selectedInstance.loader) ?? "");
     setPage(0);
   }, [selectedInstance?.name]);
 
@@ -208,16 +230,22 @@ export default function Marketplace() {
   };
 
   const resolveDependencies = async (project: Project, chosen: ModrinthVersion) => {
-    setDependencies([]); setSelectedDeps(new Set()); setUnresolvedDeps([]);
+    setDependencies([]); setSelectedDeps(new Set()); setUnresolvedDeps([]); setOptionalDeps([]); setInstalledDepTitles([]);
     if (type === "modpack") return; // .mrpack archives already bundle their dependencies
     setDependenciesLoading(true);
     const targetVersion = selectedInstance?.minecraftVersion || version || undefined;
-    const targetLoader = selectedInstance?.loader || loader || undefined;
+    const targetLoader = normLoader(selectedInstance?.loader) || loader || undefined;
     try {
-      const { resolved, unresolved } = await DependencyResolver.resolveRequired(chosen, project.project_id, targetVersion, targetLoader);
+      // What the instance already has, so those dependencies aren't offered again.
+      let installedProjectIds: Set<string> | undefined;
+      const category = type === "mod" ? "mod" : type === "resourcepack" ? "resourcepack" : type === "shader" ? "shader" : null;
+      if (selectedInstance && category) installedProjectIds = await ModUpdateService.installedProjectIds(selectedInstance.name, category).catch(() => undefined);
+      const { resolved, unresolved, optional, alreadyInstalled } = await DependencyResolver.resolveRequired(chosen, project.project_id, targetVersion, targetLoader, { installedProjectIds, includeOptional: true });
       setDependencies(resolved);
       setSelectedDeps(new Set(resolved.map((dep) => dep.project.project_id)));
       setUnresolvedDeps(unresolved);
+      setOptionalDeps(optional);
+      setInstalledDepTitles(alreadyInstalled);
     } catch {
       // Best-effort: if resolution fails, just don't show suggested dependencies.
     } finally {
@@ -229,7 +257,7 @@ export default function Marketplace() {
   // (render, confirmInstall) hit the same cache entry the fetch wrote to.
   const versionsCacheKey = (project: Project) => {
     const targetVersion = type === "modpack" ? version : (selectedInstance?.minecraftVersion || version);
-    const targetLoader = type === "modpack" ? loader : (selectedInstance?.loader || loader);
+    const targetLoader = type === "modpack" ? loader : (normLoader(selectedInstance?.loader) || loader);
     return `${project.project_id}::${targetVersion || ""}::${targetLoader || ""}`;
   };
 
@@ -244,6 +272,7 @@ export default function Marketplace() {
     if (openProjectId === project.project_id) { setOpenProjectId(null); return; }
     setOpenProjectId(project.project_id);
     setSelectedVersionId("");
+    setShowOthers(false);
     setDependencies([]); setSelectedDeps(new Set()); setUnresolvedDeps([]);
     setNewInstanceName(project.title);
     // Prefer the *target instance's* actual Minecraft version / loader over
@@ -251,7 +280,7 @@ export default function Marketplace() {
     // or set to something else entirely, which was picking the wrong
     // version for the instance the mod is actually going into.
     const targetVersion = type === "modpack" ? version : (selectedInstance?.minecraftVersion || version);
-    const targetLoader = type === "modpack" ? loader : (selectedInstance?.loader || loader);
+    const targetLoader = type === "modpack" ? loader : (normLoader(selectedInstance?.loader) || loader);
     // Cache is keyed by project + the filters actually sent to Modrinth, not
     // just the project id -- otherwise switching the game version/loader
     // after a project was already opened once would keep showing the stale
@@ -264,27 +293,55 @@ export default function Marketplace() {
         // broader query (dropping the loader, then dropping all filters) if
         // the strict query comes back empty -- each tier is still a real,
         // filtered API call, never a client-side reuse of an unfiltered list.
-        let list = await VersionService.list(project.project_id, targetVersion ? [targetVersion] : undefined, targetLoader ? [targetLoader] : undefined);
-        if (list.length === 0 && targetLoader) {
-          list = await VersionService.list(project.project_id, targetVersion ? [targetVersion] : undefined, undefined);
-        }
-        if (list.length === 0) {
-          list = await VersionService.list(project.project_id);
-        }
+        // Only builds that really fit this Minecraft version + loader are
+        // listed. Anything else is opt-in via "show other variants" below,
+        // so a wrong-loader build is never silently preselected.
+        const list = await VersionService.list(project.project_id, targetVersion ? [targetVersion] : undefined, targetLoader ? [targetLoader] : undefined);
         setVersionsByProject((state) => ({ ...state, [cacheKey]: list }));
-        const preferred = list.find((item) => (!targetVersion || item.game_versions.includes(targetVersion)) && (!targetLoader || item.loaders.includes(targetLoader)))
-          ?? list.find((item) => !targetVersion || item.game_versions.includes(targetVersion))
-          ?? list[0];
-        if (preferred) chooseVersion(project, list, preferred.id);
+        if (list[0]) chooseVersion(project, list, list[0].id);
       } catch (reason) { setVersionsError(reason instanceof Error ? reason.message : String(reason)); }
       finally { setVersionsLoading(false); }
     } else {
       const list = versionsByProject[cacheKey];
-      const preferred = list.find((item) => (!targetVersion || item.game_versions.includes(targetVersion)) && (!targetLoader || item.loaders.includes(targetLoader)))
-        ?? list.find((item) => !targetVersion || item.game_versions.includes(targetVersion))
-        ?? list[0];
-      if (preferred) chooseVersion(project, list, preferred.id);
+      if (list[0]) chooseVersion(project, list, list[0].id);
     }
+  };
+
+  // Builds that do NOT match the target instance exactly (other loader, or
+  // other Minecraft version). Only fetched when the user asks for them.
+  const toggleOthers = async (project: Project, enabled: boolean) => {
+    setShowOthers(enabled);
+    if (!enabled) return;
+    const cacheKey = versionsCacheKey(project);
+    if (othersByProject[cacheKey]) return;
+    const targetVersion = type === "modpack" ? version : (selectedInstance?.minecraftVersion || version);
+    const targetLoader = type === "modpack" ? normLoader(loader) : (normLoader(selectedInstance?.loader) || normLoader(loader));
+    setOthersLoading(true);
+    try {
+      const strictIds = new Set((versionsByProject[cacheKey] ?? []).map((item) => item.id));
+      const [sameGame, sameLoader] = await Promise.all([
+        targetVersion ? VersionService.list(project.project_id, [targetVersion], undefined).catch(() => [] as ModrinthVersion[]) : Promise.resolve([] as ModrinthVersion[]),
+        targetLoader ? VersionService.list(project.project_id, undefined, [targetLoader]).catch(() => [] as ModrinthVersion[]) : Promise.resolve([] as ModrinthVersion[]),
+      ]);
+      const seen = new Set<string>(strictIds);
+      const merged: ModrinthVersion[] = [];
+      for (const item of [...sameGame, ...sameLoader.slice(0, 15)]) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        merged.push(item);
+      }
+      setOthersByProject((state) => ({ ...state, [cacheKey]: merged }));
+    } finally {
+      setOthersLoading(false);
+    }
+  };
+  const mismatchReason = (item: ModrinthVersion) => {
+    const targetVersion = type === "modpack" ? version : (selectedInstance?.minecraftVersion || version);
+    const targetLoader = type === "modpack" ? normLoader(loader) : (normLoader(selectedInstance?.loader) || normLoader(loader));
+    const reasons: string[] = [];
+    if (targetLoader && !item.loaders.includes(targetLoader)) reasons.push(`завантажувач: ${item.loaders.join("/") || "?"}`);
+    if (targetVersion && !item.game_versions.includes(targetVersion)) reasons.push(`Minecraft: ${item.game_versions[0] ?? "?"}`);
+    return reasons.join(", ");
   };
 
   const toggleDep = (projectId: string) => {
@@ -296,7 +353,7 @@ export default function Marketplace() {
   };
 
   const confirmInstall = async (project: Project) => {
-    const versions = versionsByProject[versionsCacheKey(project)] ?? [];
+    const versions = [...(versionsByProject[versionsCacheKey(project)] ?? []), ...(othersByProject[versionsCacheKey(project)] ?? [])];
     const chosen = versions.find((item) => item.id === selectedVersionId);
     if (!chosen) { setError("Select a version first."); return; }
     setInstallingId(project.project_id); setError(null); setStatus(null);
@@ -311,7 +368,7 @@ export default function Marketplace() {
       } else {
         if (!selectedInstance) throw new Error("Select a target instance first.");
         await DownloadService.installVersion(chosen, selectedInstance.gameDirectory || "", type);
-        const toInstall = dependencies.filter((dep) => selectedDeps.has(dep.project.project_id));
+        const toInstall = [...dependencies, ...optionalDeps].filter((dep) => selectedDeps.has(dep.project.project_id));
         const failed: string[] = [];
         for (const dep of toInstall) {
           try { await DownloadService.installVersion(dep.version, selectedInstance.gameDirectory || "", dep.project.project_type); }
@@ -396,8 +453,8 @@ export default function Marketplace() {
     {<>
     <section className="market-controls">
       <div className="market-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { setPage(0); isCurseforge ? void loadCurseforge() : void load(); } }} placeholder={isCurseforge ? "Search CurseForge projects" : "Search Modrinth projects"} /></div>
-      {!isCurseforge && <MinecraftVersionPicker value={version} onChange={(value) => { setVersion(value); setPage(0); }} placeholder="Minecraft version" />}
-      {!isCurseforge && <select value={loader} onChange={(event) => { setLoader(event.target.value); setPage(0); }}><option value="">All loaders</option>{CategoryService.loaders.map((item) => <option key={item} value={item}>{item}</option>)}</select>}
+      {!isCurseforge && type !== "server" && <MinecraftVersionPicker value={version} onChange={(value) => { setVersion(value); setPage(0); }} placeholder="Minecraft version" />}
+      {!isCurseforge && type !== "server" && <select value={loader} onChange={(event) => { setLoader(event.target.value); setPage(0); }}><option value="">All loaders</option>{CategoryService.loaders.map((item) => <option key={item} value={item}>{item}</option>)}</select>}
       {!isCurseforge && <select value={sort} onChange={(event) => { setSort(event.target.value); setPage(0); }}><option value="relevance">Relevance</option><option value="downloads">Downloads</option><option value="newest">Newest</option><option value="updated">Updated</option><option value="name">Alphabetical</option></select>}
       <button type="button" className={`filter-toggle-button${showFilters ? " active" : ""}`} onClick={() => setShowFilters((v) => !v)}>
         <Filter size={15} /> Налаштування фільтрів{selectedCategories.size > 0 ? ` (${selectedCategories.size})` : ""}
@@ -496,9 +553,11 @@ export default function Marketplace() {
           })}</div> : <div className="market-empty"><Store size={24} /><h2>No projects found</h2><p>Try a different search or filter.</p></div>}
         </> : <>
           {loading && !result ? <div className="market-grid">{Array.from({ length: 8 }, (_, i) => <div className="market-skeleton" key={i} />)}</div> : result?.hits.length ? <div className="market-grid">{result.hits.map((project) => {
+            if (type === "server") return <ModrinthServerCard key={project.project_id} project={project} instance={selectedInstance} />;
             const isOpen = openProjectId === project.project_id;
             const versions = versionsByProject[versionsCacheKey(project)] ?? [];
-            const selectedVersion = versions.find((item) => item.id === selectedVersionId);
+            const others = othersByProject[versionsCacheKey(project)] ?? [];
+            const selectedVersion = [...versions, ...others].find((item) => item.id === selectedVersionId);
             const disabled = type !== "modpack" && !selectedInstance;
             return <article className="project-card" key={project.project_id}>
               <img loading="lazy" src={project.icon_url || ""} alt="" />
@@ -526,27 +585,50 @@ export default function Marketplace() {
                   <a href={`https://modrinth.com/${project.project_type}/${project.slug}`} target="_blank" rel="noreferrer"><ExternalLink size={14} /></a>
                 </div>
                 {isOpen && <div className="version-picker">
-                  {versionsLoading ? <span className="version-picker-loading"><LoaderCircle className="spin" size={13} /> Завантаження версій…</span> : versionsError ? <span className="java-error">{versionsError}</span> : versions.length ? <>
-                    <div className="version-list">
+                  {versionsLoading ? <span className="version-picker-loading"><LoaderCircle className="spin" size={13} /> Завантаження версій…</span> : versionsError ? <span className="java-error">{versionsError}</span> : <>
+                    {versions.length ? <div className="version-list">
                       {versions.map((item) => <button
                         key={item.id}
                         type="button"
                         className={`version-list-item${item.id === selectedVersionId ? " selected" : ""}`}
-                        onClick={() => chooseVersion(project, versions, item.id)}
+                        onClick={() => chooseVersion(project, [...versions, ...others], item.id)}
                       >
                         <span>{item.version_number} for {item.game_versions[0] ?? "?"}</span>
                         <span className={`version-tag version-tag-${item.version_type}`}>[{item.version_type}]</span>
                       </button>)}
-                    </div>
-                    {selectedVersion && <div className="version-selected-line">Вибрана версія: <b>{selectedVersion.version_number} for {selectedVersion.game_versions[0] ?? "?"}</b></div>}
-                    {type !== "modpack" && (dependenciesLoading ? <span className="version-picker-loading"><LoaderCircle className="spin" size={13} /> Перевірка залежностей…</span> : (dependencies.length > 0 || unresolvedDeps.length > 0) && <div className="dependency-list">
+                    </div> : <div className="version-error">Немає збірок, що підходять під {type === "modpack" ? (version || "будь-яку версію") : (selectedInstance?.minecraftVersion || version || "будь-яку версію")}{(normLoader(selectedInstance?.loader) || normLoader(loader)) ? ` / ${normLoader(selectedInstance?.loader) || normLoader(loader)}` : ""}.</div>}
+                    <label className="show-others-toggle">
+                      <input type="checkbox" checked={showOthers} onChange={(event) => void toggleOthers(project, event.target.checked)} />
+                      <span>Показати й інші варіанти <small>(система вважає, що вони, ймовірно, не підходять)</small></span>
+                    </label>
+                    {showOthers && (othersLoading ? <span className="version-picker-loading"><LoaderCircle className="spin" size={13} /> Шукаю інші варіанти…</span> : others.length ? <div className="version-list version-list--others">
+                      {others.map((item) => <button
+                        key={item.id}
+                        type="button"
+                        className={`version-list-item version-list-item--other${item.id === selectedVersionId ? " selected" : ""}`}
+                        title={`Може не підходити: ${mismatchReason(item)}`}
+                        onClick={() => chooseVersion(project, [...versions, ...others], item.id)}
+                      >
+                        <span>{item.version_number} for {item.game_versions[0] ?? "?"}<small className="mismatch-note"> · {mismatchReason(item)}</small></span>
+                        <span className={`version-tag version-tag-${item.version_type}`}>[{item.version_type}]</span>
+                      </button>)}
+                    </div> : <span className="data-dir-note">Інших варіантів не знайдено.</span>)}
+                    {selectedVersion && <div className="version-selected-line">Вибрана версія: <b>{selectedVersion.version_number} for {selectedVersion.game_versions[0] ?? "?"}</b>{mismatchReason(selectedVersion) && <div className="version-error" style={{ marginTop: 6 }}>⚠ Ця збірка, імовірно, не підходить: {mismatchReason(selectedVersion)}. Встановлюйте на свій розсуд.</div>}</div>}
+                    {type !== "modpack" && (dependenciesLoading ? <span className="version-picker-loading"><LoaderCircle className="spin" size={13} /> Перевірка залежностей…</span> : (dependencies.length > 0 || unresolvedDeps.length > 0 || optionalDeps.length > 0 || installedDepTitles.length > 0) && <div className="dependency-list">
                       {dependencies.length > 0 && <label>Потрібні також (обов'язкові залежності)</label>}
                       {dependencies.map((dep) => <label key={dep.project.project_id} className="dependency-item">
                         <input type="checkbox" checked={selectedDeps.has(dep.project.project_id)} onChange={() => toggleDep(dep.project.project_id)} />
                         <span>{dep.project.title}</span>
                         <span className="dependency-version">{dep.version.version_number}</span>
                       </label>)}
-                      {unresolvedDeps.length > 0 && <div className="version-error">Не вдалось автоматично підібрати: {unresolvedDeps.map((dep) => dep.title || dep.projectId).join(", ")}. Встановіть їх вручну через пошук.</div>}
+                      {installedDepTitles.length > 0 && <div className="data-dir-note">Вже встановлено: {installedDepTitles.join(", ")}</div>}
+                      {unresolvedDeps.length > 0 && <div className="version-error">{unresolvedDeps.map((dep) => <div key={dep.projectId}><b>{dep.title || dep.projectId}</b>: {dep.reason}</div>)}<div style={{ marginTop: 4 }}>Встановіть їх вручну через пошук або виберіть іншу версію.</div></div>}
+                      {optionalDeps.length > 0 && <label style={{ marginTop: 8 }}>Рекомендовані (необов'язкові)</label>}
+                      {optionalDeps.map((dep) => <label key={dep.project.project_id} className="dependency-item">
+                        <input type="checkbox" checked={selectedDeps.has(dep.project.project_id)} onChange={() => toggleDep(dep.project.project_id)} />
+                        <span>{dep.project.title}</span>
+                        <span className="dependency-version">{dep.version.version_number}</span>
+                      </label>)}
                     </div>)}
                     {type === "modpack" && <>
                       <label>Назва нового інстансу</label>
@@ -572,7 +654,7 @@ export default function Marketplace() {
                         </div>
                       </div>
                     )}
-                  </> : <span>No versions available for this project.</span>}
+                  </>}
                 </div>}
               </div>
             </article>;

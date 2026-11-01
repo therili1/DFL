@@ -3,52 +3,60 @@ import { VersionService, type ModrinthVersion } from "./VersionService";
 
 export type ResolvedDependency = { project: Project; version: ModrinthVersion };
 export type UnresolvedDependency = { projectId: string; title?: string; reason: string };
-export type DependencyResolution = { resolved: ResolvedDependency[]; unresolved: UnresolvedDependency[] };
+export type DependencyResolution = {
+  resolved: ResolvedDependency[];
+  unresolved: UnresolvedDependency[];
+  /** Optional dependencies that have a fitting build; offered unchecked. */
+  optional: ResolvedDependency[];
+  /** Titles of required dependencies that are already in the instance. */
+  alreadyInstalled: string[];
+};
+export type ResolveOptions = {
+  /** Modrinth project ids already present in the target instance. */
+  installedProjectIds?: Set<string>;
+  includeOptional?: boolean;
+};
 
-/**
- * Picks the best available version for a dependency: prefers a version that
- * matches both the target game version and loader, then falls back to
- * matching just the game version (mods with no explicit loader tag, e.g.
- * datapacks), then just the loader, and only uses the newest version as a
- * last resort. Silently grabbing an incompatible fallback was the previous
- * behaviour and could install a dependency build that doesn't actually work
- * with the chosen Minecraft/loader combo, so this is now tracked instead of
- * hidden.
- */
-function pickCompatibleVersion(list: ModrinthVersion[], gameVersion: string | undefined, loader: string | undefined): { version: ModrinthVersion | null; exact: boolean } {
-  if (!list.length) return { version: null, exact: false };
-  const matchesGame = (item: ModrinthVersion) => !gameVersion || item.game_versions.includes(gameVersion);
-  const matchesLoader = (item: ModrinthVersion) => !loader || item.loaders.includes(loader);
-
-  const exact = list.find((item) => matchesGame(item) && matchesLoader(item));
-  if (exact) return { version: exact, exact: true };
-
-  const gameOnly = list.find((item) => matchesGame(item));
-  if (gameOnly) return { version: gameOnly, exact: false };
-
-  const loaderOnly = list.find((item) => matchesLoader(item));
-  if (loaderOnly) return { version: loaderOnly, exact: false };
-
-  return { version: list[0], exact: false };
+// Quilt can run Fabric mods, so a Fabric build is a valid answer on Quilt.
+function acceptedLoaders(loader: string | undefined): string[] | undefined {
+  if (!loader) return undefined;
+  const lower = loader.toLowerCase();
+  return lower === "quilt" ? ["quilt", "fabric"] : [lower];
 }
 
+function fits(item: ModrinthVersion, gameVersion: string | undefined, loaders: string[] | undefined): boolean {
+  return (!gameVersion || item.game_versions.includes(gameVersion)) && (!loaders || item.loaders.some((l) => loaders.includes(l)));
+}
+
+type Build = { version: ModrinthVersion | null; hint?: string };
+
 /**
- * Walks a version's "required" Modrinth dependencies (recursively, since a
- * dependency can itself depend on something else) and resolves each one to
- * an installable Project + compatible ModrinthVersion. Optional/incompatible
- * dependencies are ignored. Cycles and duplicate projects are only resolved
- * once. The root project is excluded from the result. Anything that can't be
- * resolved to a project, or only to an incompatible version, is reported in
- * `unresolved` instead of being dropped without a trace.
+ * Finds a build that really fits this Minecraft version + loader. The query
+ * is filtered server-side (an unfiltered fetch of "every version ever" can
+ * miss the right build for popular projects), and the answer is checked again
+ * here. When nothing fits, `hint` says which Minecraft versions DO have a
+ * build for the loader, so the user knows what's going on.
  */
+async function findBuild(projectId: string, gameVersion: string | undefined, loader: string | undefined): Promise<Build> {
+  const loaders = acceptedLoaders(loader);
+  const list = await VersionService.list(projectId, gameVersion ? [gameVersion] : undefined, loaders);
+  const exact = list.find((item) => fits(item, gameVersion, loaders));
+  if (exact) return { version: exact };
+  const everything = await VersionService.list(projectId, undefined, loaders).catch(() => [] as ModrinthVersion[]);
+  const known = [...new Set(everything.flatMap((item) => item.game_versions))].slice(0, 4);
+  return { version: null, hint: known.length ? `Є збірки для: ${known.join(", ")}` : undefined };
+}
+
 async function resolveRecursive(
   version: ModrinthVersion,
   gameVersion: string | undefined,
   loader: string | undefined,
   rootProjectId: string,
+  options: ResolveOptions,
   visited: Set<string>,
-  resolved: Map<string, ResolvedDependency>,
-  unresolved: Map<string, UnresolvedDependency>,
+  out: DependencyResolution,
+  resolvedMap: Map<string, ResolvedDependency>,
+  unresolvedMap: Map<string, UnresolvedDependency>,
 ): Promise<void> {
   const required = version.dependencies.filter((dep) => dep.dependency_type === "required" && dep.project_id);
   for (const dep of required) {
@@ -57,62 +65,76 @@ async function resolveRecursive(
     visited.add(projectId);
 
     const project = await ProjectService.get(projectId).catch(() => null);
+    if (options.installedProjectIds?.has(projectId)) {
+      out.alreadyInstalled.push(project?.title ?? projectId);
+      continue;
+    }
 
+    const loaders = acceptedLoaders(loader);
     let depVersion: ModrinthVersion | null = null;
+    let hint: string | undefined;
+
+    // The mod's author may pin an exact build. Use it only if it fits; a
+    // pinned build for another Minecraft version used to be installed blindly.
     if (dep.version_id) {
-      depVersion = await VersionService.get(dep.version_id).catch(() => null);
-    } else {
+      const pinned = await VersionService.get(dep.version_id).catch(() => null);
+      if (pinned && fits(pinned, gameVersion, loaders)) depVersion = pinned;
+    }
+    if (!depVersion) {
       try {
-        // IMPORTANT (see VersionService.list's own doc comment): the
-        // versions endpoint returns *every* version ever published if no
-        // filters are passed. For a project with a huge version history
-        // (e.g. Fabric API, which has hundreds of builds), an unfiltered
-        // fetch used to come back without a build for a newer/less common
-        // Minecraft version even though a compatible one exists on
-        // Modrinth -- because pickCompatibleVersion was matching against
-        // whatever page of "every version ever" happened to come back,
-        // not because no compatible build existed. Marketplace.tsx's own
-        // version picker already filters server-side for exactly this
-        // reason; mirror that same fallback chain here (game+loader, then
-        // game only, then finally unfiltered) instead of asking for
-        // everything up front.
-        let list = await VersionService.list(projectId, gameVersion ? [gameVersion] : undefined, loader ? [loader] : undefined);
-        if (!list.length && gameVersion) {
-          list = await VersionService.list(projectId, [gameVersion], undefined);
-        }
-        if (!list.length) {
-          list = await VersionService.list(projectId);
-        }
-        const { version: picked, exact } = pickCompatibleVersion(list, gameVersion, loader);
-        if (picked && !exact) {
-          unresolved.set(projectId, { projectId, title: project?.title, reason: "No build matches the selected Minecraft version/loader — skipped to avoid installing an incompatible file." });
-          continue;
-        }
-        depVersion = picked;
-      } catch {
-        // fall through to the unresolved report below
-      }
+        const build = await findBuild(projectId, gameVersion, loader);
+        depVersion = build.version;
+        hint = build.hint;
+      } catch { /* reported below */ }
     }
 
     if (!depVersion) {
-      unresolved.set(projectId, { projectId, title: project?.title, reason: "Could not find a downloadable version for this dependency." });
+      unresolvedMap.set(projectId, {
+        projectId,
+        title: project?.title,
+        reason: `Немає збірки для ${gameVersion ?? "будь-якої версії"}${loader ? ` / ${loader}` : ""}.${hint ? ` ${hint}.` : ""}`,
+      });
       continue;
     }
     if (!project) {
-      unresolved.set(projectId, { projectId, reason: "Could not load project details for this dependency." });
+      unresolvedMap.set(projectId, { projectId, reason: "Не вдалося завантажити відомості про проєкт." });
       continue;
     }
-
-    resolved.set(projectId, { project, version: depVersion });
-    await resolveRecursive(depVersion, gameVersion, loader, rootProjectId, visited, resolved, unresolved);
+    resolvedMap.set(projectId, { project, version: depVersion });
+    await resolveRecursive(depVersion, gameVersion, loader, rootProjectId, options, visited, out, resolvedMap, unresolvedMap);
   }
 }
 
 export const DependencyResolver = {
-  resolveRequired: async (version: ModrinthVersion, rootProjectId: string, gameVersion?: string, loader?: string): Promise<DependencyResolution> => {
-    const resolved = new Map<string, ResolvedDependency>();
-    const unresolved = new Map<string, UnresolvedDependency>();
-    await resolveRecursive(version, gameVersion, loader, rootProjectId, new Set([rootProjectId]), resolved, unresolved);
-    return { resolved: Array.from(resolved.values()), unresolved: Array.from(unresolved.values()) };
+  resolveRequired: async (
+    version: ModrinthVersion,
+    rootProjectId: string,
+    gameVersion?: string,
+    loader?: string,
+    options: ResolveOptions = {},
+  ): Promise<DependencyResolution> => {
+    const out: DependencyResolution = { resolved: [], unresolved: [], optional: [], alreadyInstalled: [] };
+    const resolvedMap = new Map<string, ResolvedDependency>();
+    const unresolvedMap = new Map<string, UnresolvedDependency>();
+    const visited = new Set<string>([rootProjectId]);
+    await resolveRecursive(version, gameVersion, loader, rootProjectId, options, visited, out, resolvedMap, unresolvedMap);
+
+    if (options.includeOptional) {
+      const optional = version.dependencies.filter((dep) => dep.dependency_type === "optional" && dep.project_id);
+      for (const dep of optional) {
+        const projectId = dep.project_id as string;
+        if (projectId === rootProjectId || visited.has(projectId) || options.installedProjectIds?.has(projectId)) continue;
+        visited.add(projectId);
+        const [project, build] = await Promise.all([
+          ProjectService.get(projectId).catch(() => null),
+          findBuild(projectId, gameVersion, loader).catch(() => ({ version: null }) as Build),
+        ]);
+        if (project && build.version) out.optional.push({ project, version: build.version });
+      }
+    }
+
+    out.resolved = Array.from(resolvedMap.values());
+    out.unresolved = Array.from(unresolvedMap.values());
+    return out;
   },
 };

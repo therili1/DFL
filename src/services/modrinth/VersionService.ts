@@ -15,7 +15,7 @@ export type ModrinthVersion = {
   game_versions: string[];
   loaders: string[];
   dependencies: ModrinthDependency[];
-  files: Array<{ url: string; filename: string; primary: boolean; size: number }>;
+  files: Array<{ url: string; filename: string; primary: boolean; size: number; hashes?: { sha1?: string; sha512?: string } }>;
 };
 
 export const VersionService = {

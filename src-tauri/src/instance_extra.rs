@@ -344,3 +344,214 @@ pub async fn hash_instance_files(app: AppHandle, name: String, category: String)
     .await
     .map_err(|error| error.to_string())?
 }
+
+// ── "Check instance" helpers ──────────────────────────────────────────────
+
+fn copy_dir_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)?.filter_map(Result::ok) {
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        if source.is_dir() {
+            copy_dir_recursive(&source, &target)?;
+        } else {
+            fs::copy(&source, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies <instance>/<folder> to <instance>/<folder>-backup-<timestamp>.
+#[tauri::command]
+pub async fn backup_instance_folder(app: AppHandle, name: String, folder: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !["mods", "resourcepacks", "shaderpacks"].contains(&folder.as_str()) {
+            return Err("Unsupported folder.".to_string());
+        }
+        let dir = instance_path(&app, &name)?;
+        let source = dir.join(&folder);
+        if !source.is_dir() {
+            return Err("Nothing to back up.".to_string());
+        }
+        let stamp = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let target = dir.join(format!("{folder}-backup-{stamp}"));
+        copy_dir_recursive(&source, &target).map_err(|error| error.to_string())?;
+        Ok(target.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Points the instance at another Minecraft version. The loader version is
+/// cleared so the launcher picks the newest one for that version at launch.
+#[tauri::command]
+pub async fn set_instance_version(app: AppHandle, name: String, minecraft_version: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = instance_path(&app, &name)?;
+        let mut instance = read_instance(&dir)?;
+        instance.minecraft_version = minecraft_version;
+        instance.loader_version = None;
+        fs::write(
+            dir.join("instance.json"),
+            serde_json::to_string_pretty(&instance).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingDependency {
+    mod_id: String,
+    required_by: Vec<String>,
+}
+
+fn json_ids(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string).or_else(|| item["id"].as_str().map(str::to_string)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Reads what a jar provides (its own id + "provides" + nested jars) and,
+/// for top-level jars, what it needs.
+fn scan_mod_archive<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    depth: u8,
+    top_name: Option<&str>,
+    provided: &mut std::collections::HashSet<String>,
+    needs: &mut Vec<(String, String)>,
+) {
+    let mut nested: Vec<String> = Vec::new();
+    let mut display = top_name.unwrap_or("").to_string();
+
+    let fabric = {
+        let Ok(mut file) = archive.by_name("fabric.mod.json") else { return scan_quilt(archive, depth, top_name, provided, needs) };
+        let mut text = Vec::new();
+        let _ = file.by_ref().take(1024 * 1024).read_to_end(&mut text);
+        serde_json::from_slice::<serde_json::Value>(&text).ok()
+    };
+    let Some(json) = fabric else { return };
+
+    if let Some(id) = json["id"].as_str() {
+        provided.insert(id.to_string());
+    }
+    for id in json_ids(&json["provides"]) {
+        provided.insert(id);
+    }
+    if let Some(name) = json["name"].as_str() {
+        if top_name.is_some() {
+            display = name.to_string();
+        }
+    }
+    if top_name.is_some() {
+        if let Some(depends) = json["depends"].as_object() {
+            for key in depends.keys() {
+                needs.push((key.clone(), display.clone()));
+            }
+        }
+    }
+    if let Some(jars) = json["jars"].as_array() {
+        for jar in jars {
+            if let Some(path) = jar["file"].as_str() {
+                nested.push(path.to_string());
+            }
+        }
+    }
+    scan_nested(archive, depth, nested, provided, needs);
+}
+
+fn scan_quilt<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    depth: u8,
+    top_name: Option<&str>,
+    provided: &mut std::collections::HashSet<String>,
+    needs: &mut Vec<(String, String)>,
+) {
+    let json = {
+        let Ok(mut file) = archive.by_name("quilt.mod.json") else { return };
+        let mut text = Vec::new();
+        let _ = file.by_ref().take(1024 * 1024).read_to_end(&mut text);
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&text) else { return };
+        json
+    };
+    let loader = &json["quilt_loader"];
+    if let Some(id) = loader["id"].as_str() {
+        provided.insert(id.to_string());
+    }
+    for id in json_ids(&loader["provides"]) {
+        provided.insert(id);
+    }
+    if let Some(name) = top_name {
+        let display = loader["metadata"]["name"].as_str().unwrap_or(name).to_string();
+        for id in json_ids(&loader["depends"]) {
+            needs.push((id, display.clone()));
+        }
+    }
+    let nested: Vec<String> = loader["jars"].as_array().map(|jars| jars.iter().filter_map(|j| j.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    scan_nested(archive, depth, nested, provided, needs);
+}
+
+fn scan_nested<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    depth: u8,
+    nested: Vec<String>,
+    provided: &mut std::collections::HashSet<String>,
+    needs: &mut Vec<(String, String)>,
+) {
+    if depth >= 3 {
+        return;
+    }
+    for path in nested {
+        let bytes = {
+            let Ok(file) = archive.by_name(path.trim_start_matches('/')) else { continue };
+            let mut buffer = Vec::new();
+            if file.take(64 * 1024 * 1024).read_to_end(&mut buffer).is_err() { continue; }
+            buffer
+        };
+        if let Ok(mut inner) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) {
+            scan_mod_archive(&mut inner, depth + 1, None, provided, needs);
+        }
+    }
+}
+
+/// Mods that other (enabled) mods declare as required but that nothing in
+/// the folder provides. Modrinth's own metadata misses these sometimes, which
+/// is exactly why the marketplace's dependency step can come up short.
+#[tauri::command]
+pub async fn find_missing_mod_dependencies(app: AppHandle, name: String) -> Result<Vec<MissingDependency>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = instance_path(&app, &name)?.join("mods");
+        let Ok(read) = fs::read_dir(&dir) else { return Ok(Vec::new()) };
+        let mut provided: std::collections::HashSet<String> = ["minecraft", "java", "fabricloader", "fabric-loader", "quilt_loader", "quilt-loader"].iter().map(|s| s.to_string()).collect();
+        let mut needs: Vec<(String, String)> = Vec::new();
+        for entry in read.filter_map(Result::ok) {
+            let path = entry.path();
+            let Some(filename) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+            if !filename.to_lowercase().ends_with(".jar") {
+                continue; // skips ".jar.disabled" and everything that isn't a jar
+            }
+            let Ok(file) = fs::File::open(&path) else { continue };
+            let Ok(mut archive) = zip::ZipArchive::new(file) else { continue };
+            scan_mod_archive(&mut archive, 0, Some(&filename), &mut provided, &mut needs);
+        }
+        let mut grouped: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+        for (id, who) in needs {
+            if provided.contains(&id) {
+                continue;
+            }
+            let list = grouped.entry(id).or_default();
+            if !list.contains(&who) {
+                list.push(who);
+            }
+        }
+        Ok(grouped.into_iter().map(|(mod_id, required_by)| MissingDependency { mod_id, required_by }).collect())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}

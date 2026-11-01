@@ -14,6 +14,7 @@ export type FileUpdate = {
 
 type FileHash = { filename: string; sha1: string };
 type ApiVersion = {
+  project_id?: string;
   version_number: string;
   files: Array<{ url: string; filename: string; primary: boolean; size: number; hashes?: { sha1?: string } }>;
 };
@@ -25,6 +26,19 @@ export type UpdateCheckResult = {
 };
 
 export const ModUpdateService = {
+  // Modrinth project ids of everything already in the instance (matched by
+  // file hash), so installing a mod doesn't download its dependencies twice.
+  async installedProjectIds(name: string, category: FileCategory): Promise<Set<string>> {
+    const hashes = await invoke<FileHash[]>("hash_instance_files", { name, category });
+    if (!hashes.length) return new Set();
+    const response = await modrinthFetch<Record<string, ApiVersion>>("/version_files", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hashes: hashes.map((item) => item.sha1), algorithm: "sha1" }),
+    });
+    return new Set(Object.values(response).map((version) => version.project_id).filter((id): id is string => !!id));
+  },
+
   // Identifies every file by SHA-1 and asks Modrinth for the newest build
   // that fits this instance's Minecraft version (and loader, for mods).
   async check(name: string, category: FileCategory, minecraftVersion: string, loader: string): Promise<UpdateCheckResult> {

@@ -1,30 +1,22 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Blocks, Camera, Clock, Download, FileArchive, Globe2, ImageIcon, LoaderCircle, Play, Plus, Settings2, Store, UserRound } from "lucide-react";
+import { Blocks, Camera, Clock, Download, Globe2, Play, Plus, Settings2, Store, UserRound } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { InstanceContentService, type WorldEntry, type ScreenshotEntry } from "../services/instance/InstanceContentService";
+import { InstanceLibraryService, type ShotInfo } from "../services/instance/InstanceLibraryService";
 import { InstanceFilesService } from "../services/instance/InstanceFilesService";
 import { useInstanceStore } from "../stores/InstanceStore";
 import { useAccountStore } from "../stores/accountStore";
 import { useLogsStore } from "../stores/logsStore";
 import { getLastPlayed } from "../services/instance/lastPlayed";
+import { timeAgo } from "../services/instance/format";
 import InstanceTile from "../components/InstanceTile";
+import WorldsPanel from "../components/WorldsPanel";
+import ScreenshotsPanel, { ShotThumb } from "../components/ScreenshotsPanel";
 
 const TABS = [
   { value: "worlds", label: "Світи" },
   { value: "screenshots", label: "Скріншоти" },
 ] as const;
-
-function timeAgo(timestamp: number | undefined): string {
-  if (!timestamp) return "Ще не запускали";
-  const minutes = Math.round((Date.now() - timestamp) / 60000);
-  if (minutes < 1) return "Щойно";
-  if (minutes < 60) return `${minutes} хв тому`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours} год тому`;
-  const days = Math.round(hours / 24);
-  return days === 1 ? "Вчора" : `${days} дн тому`;
-}
 
 function greeting(): string {
   const hour = new Date().getHours();
@@ -43,18 +35,14 @@ export default function Home() {
   const running = Object.values(sessions).find((session) => session.status === "running");
 
   const [tab, setTab] = useState<(typeof TABS)[number]["value"]>("worlds");
-  const [worlds, setWorlds] = useState<WorldEntry[]>([]);
-  const [screenshots, setScreenshots] = useState<ScreenshotEntry[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [installingFor, setInstallingFor] = useState<string | null>(null);
+  const [worldCount, setWorldCount] = useState(0);
+  const [shots, setShots] = useState<ShotInfo[]>([]);
   const [lastPlayed, setLastPlayed] = useState<Record<string, number>>(() => getLastPlayed());
 
-  // Counters in the stat cards need both lists up front, so load them once
-  // (and refresh the "last played" times whenever the page is shown again).
+  // Counters and the screenshot strip need the data up front.
   useEffect(() => {
-    void InstanceContentService.listAllWorlds().then(setWorlds).catch(() => {});
-    void InstanceContentService.listAllScreenshots().then(setScreenshots).catch(() => {});
+    void InstanceLibraryService.listWorlds().then((list) => setWorldCount(list.length)).catch(() => {});
+    void InstanceLibraryService.listShots().then(setShots).catch(() => {});
   }, [instances.length]);
   useEffect(() => {
     const refresh = () => setLastPlayed(getLastPlayed());
@@ -64,20 +52,6 @@ export default function Home() {
   }, []);
   useEffect(() => { setLastPlayed(getLastPlayed()); }, [sessions]);
 
-  const reloadLists = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      if (tab === "worlds") setWorlds(await InstanceContentService.listAllWorlds());
-      else setScreenshots(await InstanceContentService.listAllScreenshots());
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    } finally {
-      setLoading(false);
-    }
-  };
-  useEffect(() => { void reloadLists(); }, [tab]);
-
   const sorted = useMemo(
     () => [...instances].sort((a, b) => (lastPlayed[b.name] ?? 0) - (lastPlayed[a.name] ?? 0)),
     [instances, lastPlayed],
@@ -85,7 +59,7 @@ export default function Home() {
   const featured = sorted[0];
   const recent = sorted.slice(0, 8);
 
-  const launch = (name: string) => navigate("/instances", { state: { launch: name } });
+  const launch = (name: string, extra?: { world?: string }) => navigate("/instances", { state: { launch: name, ...extra } });
   const openSettings = (name: string) => navigate("/instances", { state: { open: name } });
   const changePhoto = async (name: string) => {
     try {
@@ -93,24 +67,7 @@ export default function Home() {
       if (!picked) return;
       await InstanceFilesService.setIcon(name, picked);
       await loadInstances();
-    } catch (photoError) {
-      setError(photoError instanceof Error ? photoError.message : String(photoError));
-    }
-  };
-
-  const installDatapack = async (world: WorldEntry) => {
-    const key = `${world.instanceName}/${world.worldName}`;
-    setError(null);
-    try {
-      const path = await InstanceContentService.browseDatapack();
-      if (!path) return;
-      setInstallingFor(key);
-      await InstanceContentService.installWorldDatapack(world.instanceName, world.worldName, path);
-    } catch (installError) {
-      setError(installError instanceof Error ? installError.message : String(installError));
-    } finally {
-      setInstallingFor(null);
-    }
+    } catch { /* the instance page shows errors; nothing to add here */ }
   };
 
   const featuredSubtitle = featured
@@ -146,8 +103,8 @@ export default function Home() {
 
       <section className="home-stats">
         <div className="home-stat" onClick={() => navigate("/instances")}><Blocks size={16} /><b>{instances.length}</b><span>Збірок</span></div>
-        <div className="home-stat"><Globe2 size={16} /><b>{worlds.length}</b><span>Світів</span></div>
-        <div className="home-stat"><Camera size={16} /><b>{screenshots.length}</b><span>Скріншотів</span></div>
+        <div className="home-stat"><Globe2 size={16} /><b>{worldCount}</b><span>Світів</span></div>
+        <div className="home-stat"><Camera size={16} /><b>{shots.length}</b><span>Скріншотів</span></div>
         <div className="home-stat" onClick={() => navigate("/accounts")}><UserRound size={16} /><b>{account?.username ?? "—"}</b><span>Акаунт</span></div>
       </section>
 
@@ -172,11 +129,11 @@ export default function Home() {
         </section>
       )}
 
-      {screenshots.length > 0 && (
+      {shots.length > 0 && (
         <section className="home-section">
-          <div className="home-section-head"><h2>Останні скріншоти</h2></div>
+          <div className="home-section-head"><h2>Останні скріншоти</h2><button className="link-button" onClick={() => setTab("screenshots")}>Усі →</button></div>
           <div className="home-shots">
-            {screenshots.slice(0, 6).map((shot) => <img key={`${shot.instanceName}/${shot.filename}`} src={convertFileSrc(shot.path)} alt={shot.filename} title={shot.instanceName} loading="lazy" />)}
+            {shots.slice(0, 6).map((shot) => <ShotThumb key={shot.path} shot={shot} onClick={() => setTab("screenshots")} />)}
           </div>
         </section>
       )}
@@ -186,39 +143,9 @@ export default function Home() {
         <div className="market-tabs">
           {TABS.map((item) => <button key={item.value} className={tab === item.value ? "active" : ""} onClick={() => setTab(item.value)}>{item.label}</button>)}
         </div>
-
-        {error && <div className="java-error">{error}</div>}
-        {loading && <div className="data-dir-note"><LoaderCircle className="spin" size={13} /> Loading...</div>}
-
-        {tab === "worlds" && !loading && (
-          worlds.length
-            ? <div className="theme-list">
-                {worlds.map((world) => {
-                  const key = `${world.instanceName}/${world.worldName}`;
-                  return <article className="theme-card" key={key}>
-                    <div className="theme-pack-preview theme-pack-preview--placeholder"><Globe2 size={20} /></div>
-                    <div className="theme-card-info"><h3>{world.worldName}</h3><code>{world.instanceName}</code></div>
-                    <div className="java-actions">
-                      <button onClick={() => void installDatapack(world)} disabled={installingFor === key}>
-                        {installingFor === key ? <LoaderCircle className="spin" size={13} /> : <FileArchive size={13} />} Встановити датапак
-                      </button>
-                    </div>
-                  </article>;
-                })}
-              </div>
-            : <div className="java-empty"><Globe2 size={23} /><h3>Світів ще немає</h3><p>Створіть світ у грі, і він з'явиться тут.</p></div>
-        )}
-
-        {tab === "screenshots" && !loading && (
-          screenshots.length
-            ? <div className="screenshot-grid">
-                {screenshots.map((shot) => <figure className="screenshot-item" key={`${shot.instanceName}/${shot.filename}`}>
-                  <img src={convertFileSrc(shot.path)} alt={shot.filename} loading="lazy" />
-                  <figcaption>{shot.instanceName}</figcaption>
-                </figure>)}
-              </div>
-            : <div className="java-empty"><ImageIcon size={23} /><h3>Скріншотів ще немає</h3><p>Зробіть скріншот у грі (F2), і він з'явиться тут.</p></div>
-        )}
+        {tab === "worlds"
+          ? <WorldsPanel onPlay={(instanceName, world) => launch(instanceName, { world })} onChanged={(list) => setWorldCount(list.length)} />
+          : <ScreenshotsPanel />}
       </section>
     </div>
   );

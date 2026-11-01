@@ -128,7 +128,11 @@ use skins::{mc_profile_get, mc_skin_upload, mc_skin_reset, skins_library_list, s
 
 mod instance_content;
 mod instance_extra;
-use instance_extra::{hash_instance_files, list_instance_files, set_instance_file_enabled, browse_image_file, set_instance_icon, read_instance_notes, write_instance_notes};
+mod instance_servers;
+mod instance_library;
+use instance_library::{list_worlds, backup_world, delete_world, list_screenshots, screenshot_thumbnail, delete_screenshot, open_in_file_manager};
+use instance_servers::{list_instance_servers, save_instance_servers, ping_server};
+use instance_extra::{backup_instance_folder, set_instance_version, find_missing_mod_dependencies, hash_instance_files, list_instance_files, set_instance_file_enabled, browse_image_file, set_instance_icon, read_instance_notes, write_instance_notes};
 use instance_content::{get_instance_content, remove_instance_file, add_instance_file, browse_local_content_file, list_all_worlds, browse_datapack_file, install_world_datapack, list_all_screenshots};
 
 mod microsoft_auth;
@@ -1896,8 +1900,8 @@ fn classpath_separator() -> &'static str {
 struct LaunchResult { pid: u32, command: String }
 
 #[tauri::command]
-async fn launch_instance(app: AppHandle, instance_directory: String, instance_name: Option<String>, version: String, java_path: String, ram_min: u32, ram_max: u32, width: u32, height: u32, username: Option<String>, uuid: Option<String>, access_token: Option<String>, user_type: Option<String>, extra_jvm_arguments: Option<Vec<String>>) -> Result<LaunchResult, String> {
-    tauri::async_runtime::spawn_blocking(move || launch_instance_impl(app, instance_directory, instance_name, version, java_path, ram_min, ram_max, width, height, username, uuid, access_token, user_type, extra_jvm_arguments))
+async fn launch_instance(app: AppHandle, instance_directory: String, instance_name: Option<String>, version: String, java_path: String, ram_min: u32, ram_max: u32, width: u32, height: u32, username: Option<String>, uuid: Option<String>, access_token: Option<String>, user_type: Option<String>, extra_jvm_arguments: Option<Vec<String>>, quick_play_world: Option<String>, quick_play_server: Option<String>) -> Result<LaunchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || launch_instance_impl(app, instance_directory, instance_name, version, java_path, ram_min, ram_max, width, height, username, uuid, access_token, user_type, extra_jvm_arguments, quick_play_world, quick_play_server))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -2074,7 +2078,7 @@ fn get_system_memory_mb() -> u64 {
     0
 }
 
-fn launch_instance_impl(app: AppHandle, instance_directory: String, instance_name: Option<String>, version: String, java_path: String, ram_min: u32, ram_max: u32, width: u32, height: u32, username: Option<String>, uuid: Option<String>, access_token: Option<String>, user_type: Option<String>, extra_jvm_arguments: Option<Vec<String>>) -> Result<LaunchResult, String> {
+fn launch_instance_impl(app: AppHandle, instance_directory: String, instance_name: Option<String>, version: String, java_path: String, ram_min: u32, ram_max: u32, width: u32, height: u32, username: Option<String>, uuid: Option<String>, access_token: Option<String>, user_type: Option<String>, extra_jvm_arguments: Option<Vec<String>>, quick_play_world: Option<String>, quick_play_server: Option<String>) -> Result<LaunchResult, String> {
     // Discord Rich Presence: announce "Playing <instance>" the moment the
     // process actually starts (see the spawn below), and let it fall back
     // to whatever page-based activity the frontend sets once the process
@@ -2134,6 +2138,16 @@ fn launch_instance_impl(app: AppHandle, instance_directory: String, instance_nam
     // feature (is_demo_user, is_quick_play_*) applies to a normal launch.
     let mut active_features: HashMap<String, bool> = HashMap::new();
     active_features.insert("has_custom_resolution".to_string(), true);
+    // "Play this world": 1.20+ launches straight into a singleplayer world.
+    if let Some(world) = quick_play_world.as_ref().filter(|w| !w.trim().is_empty()) {
+        active_features.insert("is_quick_play_singleplayer".to_string(), true);
+        substitutions.insert("quickPlaySingleplayer", world.clone());
+    }
+    // "Play on this server": joins a multiplayer server right after loading.
+    else if let Some(server) = quick_play_server.as_ref().filter(|s| !s.trim().is_empty()) {
+        active_features.insert("is_quick_play_multiplayer".to_string(), true);
+        substitutions.insert("quickPlayMultiplayer", server.trim().to_string());
+    }
 
     let mut jvm_arguments = vec![
         format!("-Xms{ram_min}M"),
@@ -3220,7 +3234,7 @@ pub fn run() {
             discord_presence::init(read_app_config(&app.handle().clone()).discord_presence_enabled);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![greet, get_data_directory, browse_data_directory, set_data_directory, create_instance, list_instances, get_active_instance, delete_instance, rename_instance, change_instance_folder, open_instance_folder, scan_java, save_java, remove_java, browse_java, download_java, open_java_folder, delete_java_runtime, download_version, launch_instance, discord_presence_update, discord_presence_clear, get_discord_presence_enabled, set_discord_presence_enabled, list_gpus, get_gpu_preference, set_gpu_preference, get_system_memory_mb, get_fabric_loader_url, get_quilt_loader_url, list_fabric_loader_versions, list_quilt_loader_versions, list_forge_versions, list_neoforge_versions, install_forge, install_neoforge, list_accounts, save_account, remove_account, browse_skin_file, install_modrinth_file, install_modrinth_modpack, import_mrpack, theme_install, theme_list, theme_current, theme_activate, theme_deactivate, theme_remove, theme_read_css, theme_read_page_css, theme_write_page_css, theme_update_layout, browse_dftp_file, browse_theme_asset, browse_theme_fonts, browse_custom_css_file, theme_pack, theme_download_template, theme_download_dev_example, theme_download_video_example, theme_read_template, theme_list_templates, theme_write_template, theme_read_theme_js, theme_write_theme_js, open_theme_url, get_instance_content, remove_instance_file, add_instance_file, browse_local_content_file, list_all_worlds, browse_datapack_file, install_world_datapack, list_all_screenshots, list_instance_files, hash_instance_files, set_instance_file_enabled, browse_image_file, set_instance_icon, read_instance_notes, write_instance_notes, ely_login, ely_refresh, ely_logout, ms_login_start, ms_login_complete, ms_refresh, ms_logout, save_gemini_api_key, has_gemini_api_key, set_ai_helper_enabled, get_ai_helper_enabled, get_ai_helper_visible, generate_theme_css, gemini_chat, save_chat_message_as_css, assistant_chat, marketplace_list_themes, marketplace_download_theme, marketplace_rate_theme, marketplace_upload_theme, marketplace_status, search_curseforge_mods, get_curseforge_mod, get_curseforge_mod_files, install_curseforge_modpack, mc_profile_get, mc_skin_upload, mc_skin_reset, skins_library_list, skins_library_add, skins_library_remove])
+        .invoke_handler(tauri::generate_handler![greet, get_data_directory, browse_data_directory, set_data_directory, create_instance, list_instances, get_active_instance, delete_instance, rename_instance, change_instance_folder, open_instance_folder, scan_java, save_java, remove_java, browse_java, download_java, open_java_folder, delete_java_runtime, download_version, launch_instance, discord_presence_update, discord_presence_clear, get_discord_presence_enabled, set_discord_presence_enabled, list_gpus, get_gpu_preference, set_gpu_preference, get_system_memory_mb, get_fabric_loader_url, get_quilt_loader_url, list_fabric_loader_versions, list_quilt_loader_versions, list_forge_versions, list_neoforge_versions, install_forge, install_neoforge, list_accounts, save_account, remove_account, browse_skin_file, install_modrinth_file, install_modrinth_modpack, import_mrpack, theme_install, theme_list, theme_current, theme_activate, theme_deactivate, theme_remove, theme_read_css, theme_read_page_css, theme_write_page_css, theme_update_layout, browse_dftp_file, browse_theme_asset, browse_theme_fonts, browse_custom_css_file, theme_pack, theme_download_template, theme_download_dev_example, theme_download_video_example, theme_read_template, theme_list_templates, theme_write_template, theme_read_theme_js, theme_write_theme_js, open_theme_url, get_instance_content, remove_instance_file, add_instance_file, browse_local_content_file, list_all_worlds, browse_datapack_file, install_world_datapack, list_all_screenshots, list_instance_files, hash_instance_files, backup_instance_folder, set_instance_version, find_missing_mod_dependencies, set_instance_file_enabled, browse_image_file, set_instance_icon, read_instance_notes, write_instance_notes, list_instance_servers, save_instance_servers, ping_server, list_worlds, backup_world, delete_world, list_screenshots, screenshot_thumbnail, delete_screenshot, open_in_file_manager, ely_login, ely_refresh, ely_logout, ms_login_start, ms_login_complete, ms_refresh, ms_logout, save_gemini_api_key, has_gemini_api_key, set_ai_helper_enabled, get_ai_helper_enabled, get_ai_helper_visible, generate_theme_css, gemini_chat, save_chat_message_as_css, assistant_chat, marketplace_list_themes, marketplace_download_theme, marketplace_rate_theme, marketplace_upload_theme, marketplace_status, search_curseforge_mods, get_curseforge_mod, get_curseforge_mod_files, install_curseforge_modpack, mc_profile_get, mc_skin_upload, mc_skin_reset, skins_library_list, skins_library_add, skins_library_remove])
         .run(tauri::generate_context!())
         .expect("error while running Dream Future Launcher");
 }

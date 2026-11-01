@@ -131,7 +131,7 @@ export default function Instances() {
     return java.path;
   };
 
-  const launch = async (instance: Instance, accountOverride?: Account) => {
+  const launch = async (instance: Instance, accountOverride?: Account, quickPlayWorld?: string, quickPlayServer?: string) => {
     const account = accountOverride ?? selectedAccount;
     setLaunchError(null);
     setLaunching(instance.name);
@@ -233,6 +233,8 @@ export default function Instances() {
         // forwarded; only Offline accounts have none.
         accessToken: account?.type === "Ely.by" || account?.type === "Microsoft" ? account.accessToken : undefined,
         extraJvmArguments,
+        quickPlayWorld,
+        quickPlayServer,
       });
 
       setLaunchStatus(`Launched (pid ${result.pid}).`);
@@ -313,12 +315,12 @@ export default function Instances() {
   // Home asks this page to launch / open an instance by navigating here
   // with router state ({ launch: name } or { open: name }).
   useEffect(() => {
-    const requested = location.state as { launch?: string; open?: string } | null;
+    const requested = location.state as { launch?: string; open?: string; world?: string; server?: string } | null;
     if (!requested || (!requested.launch && !requested.open) || !instances.length) return;
     const target = instances.find((item) => item.name === (requested.launch ?? requested.open));
     navigate(location.pathname, { replace: true, state: null });
     if (!target) return;
-    if (requested.launch) void launch(target);
+    if (requested.launch) void launch(target, undefined, requested.world, requested.server);
     else { selectInstance(target); setOpenedInstance(target.name); }
   }, [location.state, instances]);
   const openedInstanceData = openedInstance ? instances.find((item) => item.name === openedInstance) ?? null : null;
@@ -368,6 +370,9 @@ export default function Instances() {
       onDuplicate={() => void duplicate(openedInstanceData)}
       onDelete={() => { if (window.confirm(`Delete ${openedInstanceData.name}?`)) { void deleteInstance(openedInstanceData.name); setOpenedInstance(null); } }}
       onDownloadContent={() => { selectInstance(openedInstanceData); navigate("/marketplace"); }}
+      onPlayServer={(address) => void launch(openedInstanceData, undefined, undefined, address)}
+      onPlayWorld={(world) => void launch(openedInstanceData, undefined, world)}
+      onBrowseServers={() => { selectInstance(openedInstanceData); navigate("/marketplace", { state: { type: "server" } }); }}
     />}
     {instances.length > 0 && <div className="instances-toolbar">
       <div className="instances-search"><Search size={14} /><input value={librarySearch} onChange={(event) => setLibrarySearch(event.target.value)} placeholder="Search instances…" /></div>
@@ -380,8 +385,6 @@ export default function Instances() {
       <span className="instances-count">{visibleInstances.length} of {instances.length}</span>
     </div>}
     {loading && !instances.length ? <div className="instance-loading">Loading your instances…</div> : instances.length ? (visibleInstances.length ? <div className={`instance-tiles instance-tiles--${tileSize}`}>{visibleInstances.map((instance) => <InstanceTile key={instance.name} instance={instance} launching={launching === instance.name} onOpenSettings={() => { selectInstance(instance); setOpenedInstance(instance.name); }} onLaunch={() => void launch(instance)} onChangePhoto={() => void changePhoto(instance)} />)}</div> : <div className="instances-empty-filtered"><Search size={20} /><span>No instances match your search.</span></div>) : <div className="instances-empty"><div className="empty-icon"><Blocks size={24} /></div><span className="eyebrow">YOUR LIBRARY IS READY</span><h2>No instances yet</h2><p>Create your first Minecraft instance to get started.</p><button className="primary-button" onClick={() => setModal(true)}><Plus size={15} /> Create Instance</button></div>}
-     {instances.length > 0 && <section className="launch-debug-builder"><div className="section-heading"><div><span className="eyebrow"><Terminal size={13} /> LAUNCH CORE</span><h2>Build Launch Command</h2><p className="section-description">Prepare a launch command for the selected instance. Minecraft will not start yet.</p></div></div><div className="launch-form-grid"><label>Java<select value={selectedJava?.path || ""} onChange={(event) => { const java = javaInstallations.find((item) => item.path === event.target.value); if (java) useJavaStore.getState().setDefaultJava(java); }}><option value="">System Java</option>{javaInstallations.map((java) => <option key={java.path} value={java.path}>{java.version} · {java.vendor}</option>)}</select></label><label>RAM Minimum (MB)<input type="number" min={512} max={memory.maximumMemoryMb} value={ramMin} onChange={(event) => setRamMin(Number(event.target.value))} /></label><label>RAM Maximum (MB)<input type="number" min={512} max={memory.maximumMemoryMb} value={ramMax} onChange={(event) => setRamMax(Number(event.target.value))} /></label><label>Width<input type="number" min={640} value={width} onChange={(event) => setWidth(Number(event.target.value))} /></label><label>Height<input type="number" min={480} value={height} onChange={(event) => setHeight(Number(event.target.value))} /></label><label className="full-row">Java Arguments<input value={javaArgs} onChange={(event) => setJavaArgs(event.target.value)} placeholder="-XX:+UseZGC -Dfoo=bar" /></label></div><div className="memory-note">System RAM: {memory.systemMemoryMb} MB · Maximum allowed: {memory.maximumMemoryMb} MB · Recommended: {memory.recommendedMemoryMb} MB</div><button className="primary-button" onClick={() => buildLaunchCommand(instances[0])}><Terminal size={15} /> Build Launch Command</button></section>}
-     {launchCommand && <section className="launch-debug-panel"><div className="section-heading"><div><span className="eyebrow">LAUNCH DEBUG</span><h2>Command prepared</h2></div><button className="text-button" onClick={() => setLaunchCommand(null)}>Clear</button></div><div className="debug-grid"><div><span>Java</span><strong>{launchCommand.javaPath}</strong></div><div><span>RAM</span><strong>{launchCommand.ram}</strong></div><div><span>Version</span><strong>{launchCommand.version}</strong></div><div><span>Working Directory</span><strong>{launchCommand.workingDirectory}</strong></div><div><span>Libraries</span><strong>{launchCommand.libraries.length ? launchCommand.libraries.length : "Not downloaded yet"}</strong></div></div><pre className="command-output">{launchCommand.command}</pre></section>}
     {contentModal && <div className="modal-backdrop" onClick={() => setContentModal(null)}><div className="modal-card compact-modal" onClick={(event) => event.stopPropagation()}>
       <button className="modal-close" onClick={() => setContentModal(null)}><X size={17} /></button>
       <span className="eyebrow">{contentModal.mode === "edit" ? "EDIT INSTANCE CONTENT" : "INSTANCE CONTENT"}</span>

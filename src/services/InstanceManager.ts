@@ -16,6 +16,8 @@ export type LaunchInstanceInput = {
   accessToken?: string;
   userType?: string;
   extraJvmArguments?: string[];
+  quickPlayWorld?: string;
+  quickPlayServer?: string;
 };
 export type LaunchResult = { pid: number; command: string };
 

@@ -1,8 +1,9 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { Bell, Download, Search, Sparkles, Terminal, UserRound, Wifi, WifiOff } from "lucide-react";
 import { isTauri, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getInstanceSettings, renderPresenceText } from "../services/instance/instanceSettings";
 import Sidebar from "../components/Sidebar";
 import AccountQuickPanel from "../components/AccountQuickPanel";
 import Home from "../pages/Home";
@@ -66,6 +67,10 @@ export default function MainLayout() {
   const applyAccent = useAccentStore((state) => state.apply);
   const refreshAiHelper = useAiHelperStore((state) => state.refresh);
   const aiHelperVisible = useAiHelperStore((state) => state.visible);
+  // All pages share one scroll container; without this, opening a page
+  // while another was scrolled left its title hidden under the top bar.
+  const pageScrollRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { pageScrollRef.current?.scrollTo({ top: 0 }); }, [location.pathname]);
   const title = location.pathname === "/" ? "Home" : location.pathname.slice(1).replace("-", " ");
   const [isOnline, setIsOnline] = useState(() => (typeof navigator === "undefined" ? true : navigator.onLine));
   const [accountPanelOpen, setAccountPanelOpen] = useState(false);
@@ -107,23 +112,31 @@ export default function MainLayout() {
   // page state showing. Otherwise it reflects the current page (and, on
   // the theme editor/maker, which theme is active).
   const logSessions = useLogsStore((state) => state.sessions);
+  const instancesForPresence = useInstanceStore((state) => state.instances);
   useEffect(() => {
     if (!isTauri()) return;
     const running = Object.values(logSessions).find((session) => session.status === "running");
     if (running) {
-      void invoke("discord_presence_update", { details: `Грає у ${running.instanceName}`, state: `Minecraft ${running.version}` }).catch(() => {});
+      // Per-instance custom status (instance Settings tab).
+      const custom = getInstanceSettings(running.instanceName);
+      if (!custom.discordEnabled) { void invoke("discord_presence_clear").catch(() => {}); return; }
+      const known = instancesForPresence.find((item) => item.name === running.instanceName);
+      const values = { instance: running.instanceName, version: running.version, loader: known?.loader ?? "", player: selectedAccount?.username ?? "" };
+      const details = custom.discordDetails.trim() ? renderPresenceText(custom.discordDetails, values) : `Грає у ${running.instanceName}`;
+      const stateLine = custom.discordState.trim() ? renderPresenceText(custom.discordState, values) : `Minecraft ${running.version}`;
+      void invoke("discord_presence_update", { details, state: stateLine }).catch(() => {});
       return;
     }
     const pageKey = location.pathname === "/" ? "home" : location.pathname.slice(1);
     const details = PAGE_PRESENCE[pageKey] ?? "У лаунчері";
     void invoke("discord_presence_update", { details, state: "Dream Future Launcher" }).catch(() => {});
-  }, [location.pathname, logSessions]);
+  }, [location.pathname, logSessions, instancesForPresence, selectedAccount?.username]);
   const globalTitle = title.charAt(0).toUpperCase() + title.slice(1);
 
   return (
     <div className={`app-shell ${isDark ? "theme-dark" : "theme-light"}`}>
       {accountPanelOpen && <AccountQuickPanel onClose={() => setAccountPanelOpen(false)} />}
-      <Sidebar />
+      <Sidebar onOpenAccount={() => setAccountPanelOpen(true)} />
       <main className="main-area">
         <header className="topbar">
           <div className="breadcrumb"><span>Dream Future Launcher</span><b>/</b><strong>{globalTitle}</strong></div>
@@ -147,7 +160,7 @@ export default function MainLayout() {
             <div className="profile" role="button" tabIndex={0} style={{ cursor: "pointer" }} onClick={() => setAccountPanelOpen(true)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") setAccountPanelOpen(true); }}>{resolveAvatarSrc(selectedAccount?.skinPath) ? <img className="profile-avatar-image" src={resolveAvatarSrc(selectedAccount?.skinPath)} alt="" /> : <div className="avatar"><UserRound size={15} /></div>}<span>{selectedAccount?.username ?? "Guest profile"}</span></div>
           </div>
         </header>
-        <div className="page-content">
+        <div className="page-content" ref={pageScrollRef}>
           {PAGES.map((page) => (
             <div key={page.key} style={{ display: location.pathname === page.path ? "contents" : "none" }}>{page.element}</div>
           ))}

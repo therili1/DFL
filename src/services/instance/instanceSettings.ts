@@ -9,6 +9,10 @@ export type InstanceSettings = {
   width: number;
   height: number;
   javaArgs: string;
+  // Custom Discord Rich Presence while this instance is running.
+  discordEnabled: boolean;
+  discordDetails: string; // top line, empty = default ("Грає у {instance}")
+  discordState: string;   // second line, empty = default ("Minecraft {version}")
 };
 
 const KEY = "dfl.instanceSettings.v1";
@@ -39,7 +43,7 @@ export function setDefaultRam(mb: number) {
 }
 
 export function defaultInstanceSettings(): InstanceSettings {
-  return { ramMin: 512, ramMax: getDefaultRam(), width: 1280, height: 720, javaArgs: "" };
+  return { ramMin: 512, ramMax: getDefaultRam(), width: 1280, height: 720, javaArgs: "", discordEnabled: true, discordDetails: "", discordState: "" };
 }
 
 export function getInstanceSettings(name: string): InstanceSettings {
@@ -61,4 +65,15 @@ export function moveInstanceSettings(oldName: string, newName: string) {
     const all = readAll();
     if (all[oldName]) { all[newName] = all[oldName]; delete all[oldName]; localStorage.setItem(KEY, JSON.stringify(all)); }
   } catch { /* ignore */ }
+}
+
+// Fills {instance} {version} {loader} {player} in a custom presence line.
+export function renderPresenceText(template: string, values: { instance: string; version: string; loader: string; player: string }): string {
+  return template
+    .replace(/\{instance\}/gi, values.instance)
+    .replace(/\{version\}/gi, values.version)
+    .replace(/\{loader\}/gi, values.loader)
+    .replace(/\{player\}/gi, values.player)
+    .trim()
+    .slice(0, 128);
 }
