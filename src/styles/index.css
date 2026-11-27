@@ -380,6 +380,19 @@ select option, select optgroup { background: #0f151e; color: #e8ecf3; }
 .home-actions button { display: inline-flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 10px; background: #121a26; color: #e8ecf3; border: 1px solid #1f2a3a; }
 .home-actions button:hover { background: color-mix(in srgb, var(--accent) 22%, #121a26); }
 .home-section { display: flex; flex-direction: column; gap: 12px; }
+
+.home-server-promo { margin-top: 6px; }
+.promo-card { display: flex; align-items: center; gap: 16px; padding: 16px 20px; border-radius: 14px; border: 1px solid color-mix(in srgb, var(--accent) 26%, #1b2433); background: linear-gradient(120deg, color-mix(in srgb, var(--accent) 12%, #5b21b6), #0b111a 65%); color: #e8ecf3; }
+.promo-icon { flex:none; color: #a855f7; }
+.promo-body { flex:1; min-width:0; }
+.promo-title { display:block; margin:0 0 4px; font-size: 14px; font-weight: 700; }
+.promo-text { margin:0; color: #cbd5e1; font-size: 11.5px; line-height: 1.45; }
+.promo-link { display:inline-flex; align-items:center; gap:8px; margin-top: 8px; padding: 8px 14px; border-radius: 8px; background: rgba(255,255,255,0.08); color: #f472b6; font-size: 11px; font-weight: 700; text-decoration:none; border: 1px solid color-mix(in srgb, var(--accent) 30%, #f472b6); }
+.promo-link:hover { background: color-mix(in srgb, var(--accent) 20%, #f472b6); color: #fff; border-color: #f472b6; }
+.theme-light .promo-card { background: linear-gradient(120deg, color-mix(in srgb, var(--accent) 12%, #5b21b6), #f8fafc 65%); border-color: color-mix(in srgb, var(--accent) 26%, #dce2ee); color:#172033; }
+.theme-light .promo-text { color:#475569; }
+.theme-light .promo-link { background: rgba(91,33,182,0.10); color:#7e22ce; border-color: color-mix(in srgb, var(--accent) 30%, #a855f7); }
+.theme-light .promo-link:hover { background: #a855f7; color:#fff; border-color:#a855f7; }
 .home-section-head { display: flex; align-items: center; justify-content: space-between; }
 .home-section-head h2 { margin: 0; font-size: 16px; }
 .link-button { background: transparent; border: 0; color: var(--accent); cursor: pointer; font-size: 13px; }
