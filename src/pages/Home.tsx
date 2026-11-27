@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Blocks, Camera, Clock, Discord, Download, Globe2, Play, Plus, Settings2, Store, UserRound } from "lucide-react";
+import { Blocks, Camera, Clock, Download, Globe2, Link, Play, Plus, Settings2, Store, UserRound } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { InstanceLibraryService, type ShotInfo } from "../services/instance/InstanceLibraryService";
 import { InstanceFilesService } from "../services/instance/InstanceFilesService";
@@ -117,7 +117,7 @@ export default function Home() {
 
       <section className="home-server-promo">
         <div className="promo-card">
-          <div className="promo-icon"><Discord size={20} /></div>
+          <div className="promo-icon"><Link size={20} /></div>
           <div className="promo-body">
             <strong className="promo-title">Граєш на сервері Final Breach?</strong>
             <p className="promo-text">Приєднайся до спільноти, знайди спадособи та розповідай про свої пригоди у Discord.</p>
